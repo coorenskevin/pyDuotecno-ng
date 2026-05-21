@@ -169,9 +169,14 @@ class PyDuotecno:
                 ),
                 timeout=PW_TIMEOUT,
             )
-        except TimeoutError:
-            await self.disconnect()
-            raise InvalidPassword()
+        except TimeoutError as e:
+            try:
+                await self.disconnect()
+            except Exception:
+                self._log.exception("Cleanup after login timeout failed; ignoring")
+            raise InvalidPassword(
+                "Login handshake timed out — wrong password or unresponsive controller"
+            ) from e
 
         if testOnly:
             await self.disconnect()
@@ -412,9 +417,14 @@ class PyDuotecno:
                     await asyncio.sleep(0.1)
                 await asyncio.wait_for(self._loadTaskUnits(), timeout=LOAD_UNIT_TIMEOUT)
                 self._log.info("Units discoverd")
-            except TimeoutError:
-                await self.disconnect()
-                raise LoadFailure()
+            except TimeoutError as e:
+                try:
+                    await self.disconnect()
+                except Exception:
+                    self._log.exception("Cleanup after load timeout failed; ignoring")
+                raise LoadFailure(
+                    "Timed out scanning nodes/units from bus"
+                ) from e
         # in case of skipload we do want to request the status again
         self._log.info("Requesting unit status")
         asyncio.create_task(self.requestStatus())
