@@ -9,6 +9,7 @@ from .protocol import (
     EV_UNITSENSSTATUS_1,
     EV_UNITCONTROLSTATUS_0,
     EV_UNITMACROCOMMAND_0,
+    SwitchStatus,
     calc_value,
 )
 
@@ -222,6 +223,9 @@ class DimUnit(BaseUnit):
             return False
         return True
 
+    def is_on_timer(self) -> bool:
+        return self.is_on() and self._state == SwitchStatus.PIRTIMED.value
+
     def get_dimmer_state(self) -> int:
         return self._value
 
@@ -262,6 +266,9 @@ class SwitchUnit(BaseUnit):
         if self._state == 0:
             return False
         return True
+
+    def is_on_timer(self) -> bool:
+        return self.is_on() and self._state == SwitchStatus.PIRTIMED.value
 
     async def turn_on(self) -> None:
         """Switch on."""
