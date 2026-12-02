@@ -108,6 +108,25 @@ class PyDuotecno:
         self.packetLock = asyncio.Lock()
         self.receiveQueue = asyncio.Queue()
         self.sendQueue = asyncio.Queue()
+        self._connection_listeners: list = []
+
+    def on_connection_change(self, callback) -> None:
+        """Register callback(connected: bool), called when the link goes down
+        or comes back (after login and the database check)."""
+        self._connection_listeners.append(callback)
+
+    def remove_connection_change(self, callback) -> None:
+        try:
+            self._connection_listeners.remove(callback)
+        except ValueError:
+            pass
+
+    def _notify_connection(self, connected: bool) -> None:
+        for callback in list(self._connection_listeners):
+            try:
+                callback(connected)
+            except Exception:  # noqa: BLE001
+                self._log.exception("Connection listener failed")
 
     @property
     def connected(self) -> bool:
@@ -207,6 +226,7 @@ class PyDuotecno:
         self.connectionOK.clear()
         if self.reconnectTask is not None and not self.reconnectTask.done():
             return
+        self._notify_connection(False)
         self._log.warning(
             "Connection to Duotecno gateway %s:%s lost (%s); reconnecting",
             self.host,
@@ -317,6 +337,7 @@ class PyDuotecno:
             raise
 
         self._log.info("Requesting unit status")
+        self._notify_connection(True)
         self.statusTask = asyncio.create_task(self.requestStatus())
         self.hbTask = asyncio.create_task(self.heartbeatTask())
 
@@ -522,6 +543,9 @@ class PyDuotecno:
                         pass
                 if isinstance(new_unit, VirtualUnit):
                     new_unit.is_mood = bool(self._json_unit_value(unit, "isMood", default=False))
+                    new_unit.user_adjustable = bool(
+                        self._json_unit_value(unit, "userAdjustable", default=False)
+                    )
                 self.nodes[address].units[unit_address] = new_unit
                 normalized_device["units"].append(
                     {
@@ -544,6 +568,7 @@ class PyDuotecno:
         # area/floor assignment after entities are created.
         self.json = {"devices": normalized_devices}
         await self._load_audio_names()
+        await self._load_moods()
 
     async def _wait_database_ready(self) -> None:
         """Wait until the gateway's unit database is ready ([64,5,2]).
@@ -574,6 +599,35 @@ class PyDuotecno:
                 state,
             )
             await asyncio.sleep(DB_READY_POLL)
+
+    async def _load_moods(self) -> None:
+        """The gateway's config/moods.json (what the Duotecno apps use) marks
+        the gateway's virtuals that users may switch ("userAdjustable", e.g.
+        "After 22h"). Entry ids are unit numbers on the gateway node."""
+        gateway = next(
+            (n for n in self.nodes.values() if n.nodeType == NodeType.Gateway),
+            self.nodes.get(0xFC),
+        )
+        if gateway is None:
+            return
+        url = str(
+            URL.build(scheme="http", host=self.host, port=8080).with_path(
+                "/config/download/moods.json"
+            )
+        )
+        try:
+            data = await self.fetch_json(url)
+        except Exception as err:  # noqa: BLE001 - optional metadata
+            self._log.info("No moods from %s (%s)", url, err)
+            return
+        entries = data.get("moods") if isinstance(data, dict) else None
+        for entry in entries or []:
+            try:
+                unit = gateway.units.get(int(entry["id"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if isinstance(unit, VirtualUnit) and entry.get("userAdjustable"):
+                unit.user_adjustable = True
 
     async def _load_audio_names(self) -> None:
         """Destination and source names for audio units from the gateway's
@@ -778,6 +832,11 @@ class PyDuotecno:
                 tmp = tmp[1:]
             if tmp == "":
                 # Empty line: ignore it (this used to stop the reader for good).
+                continue
+            if tmp.startswith("122,"):
+                # Raw CAN/DALI frames tunnelled by the gateway (~26/s on Home
+                # even without subscribing): nothing for us, skip the parse.
+                self.nextHeartbeat = time.time() + HB_BUSEMPTY
                 continue
             self._log.debug('RX: "%s"', tmp)
             self.nextHeartbeat = time.time() + HB_BUSEMPTY

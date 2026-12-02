@@ -383,6 +383,8 @@ class VirtualUnit(BaseUnit):
     _status: int = 0
     _learned: bool = False  # an event-3 answer arrived on this connection
     is_mood: bool = False
+    # Users may switch it (moods.json / nodedatabase "userAdjustable").
+    user_adjustable: bool = False
 
     async def handlePacket(self, packet: BaseMessage) -> None:
         if isinstance(packet, EV_UNITCONTROLSTATUS_0):
@@ -411,6 +413,13 @@ class VirtualUnit(BaseUnit):
 
     def is_error(self) -> bool:
         return self._status == 2
+
+    async def set_state(self, on: bool) -> None:
+        """Switch the virtual on or off. There is no plain "set" that bindings
+        react to ([168,3] does not move the bit), so press only when the
+        known state differs, like Studio (garage-tested 2026-11-23)."""
+        if self.is_on() != bool(on):
+            await self.press()
 
     async def press(self) -> None:
         """Short press (function 2, Puls): toggles the virtual and fires its
