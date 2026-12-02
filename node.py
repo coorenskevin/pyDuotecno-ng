@@ -40,6 +40,7 @@ class Node:
         softwareVersion: str | None,
         writer: Callable[[str], Awaitable[None]],
         pwaiter: Callable[[str, str | None], Awaitable[None]],
+        connected: Callable[[], bool] | None = None,
     ) -> None:
         self._log = logging.getLogger("pyduotecno-node")
         self.installation_id = installation_id
@@ -52,6 +53,7 @@ class Node:
         self.softwareVersion = softwareVersion
         self.writer = writer
         self.pwaiter = pwaiter
+        self._connected = connected
         self.isLoaded = asyncio.Event()
         self.isLoaded.clear()
         self.units = {}
@@ -65,6 +67,10 @@ class Node:
     async def disable(self) -> None:
         for unit in self.units.values():
             await unit.disable()
+
+    def is_connected(self) -> bool:
+        """True while the controller's link to the gateway is up."""
+        return True if self._connected is None else bool(self._connected())
 
     def get_name(self) -> str:
         return self.name

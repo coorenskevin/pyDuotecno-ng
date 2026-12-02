@@ -102,6 +102,10 @@ class BaseUnit:
 
     async def _update(self, data: dict[str, str | int | float | bool]) -> None:
         changed = False
+        if not self._available and self.node.is_connected():
+            # Any status from the unit itself proves it is reachable: show it
+            # straight away instead of waiting for the whole sweep to finish.
+            data = {**data, "available": True}
         for key, new_val in data.items():
             cur_val = getattr(self, f"_{key}", None)
             if cur_val is None or cur_val != new_val:
@@ -117,8 +121,14 @@ class BaseUnit:
                     self._log.exception("Status update callback failed for %s", self.name)
 
 
+SENSOR_TYPES = {0: "temperature", 1: "ph", 2: "lux", 3: "ampere"}
+
+
 class SensUnit(BaseUnit):
     _unitType: int = 4
+    # What the sensor measures: config & 3 (0 temperature, 1 pH, 2 lux,
+    # 3 ampere). Known from nodedatabase unitConfig before any status arrives.
+    sensor_type: int = 0
     _control: int = 0  # thermostat switched on (1) or off (0)
     _state: int = 0  # 0 idle, 1 heating, 2 cooling (0 while switched off)
     _preset: int = 0
@@ -139,6 +149,7 @@ class SensUnit(BaseUnit):
             packet, EV_UNITSENSSTATUS_1
         ):
             tmp: dict[str, str | int | float] = {}
+            self.sensor_type = packet.config & 3
             tmp["control"] = packet.controlState
             if packet.controlState == 0:
                 tmp["state"] = 0
@@ -192,8 +203,10 @@ class SensUnit(BaseUnit):
         await self.writer(f"[136,3,{self.node.address},{self.unit},1]")
 
     async def set_temp(self, temp: float) -> None:
-        # round(): 21.3 * 10 is 212.999..., which int() would send as 21.2
-        msb, lsb = divmod(int(round(temp * 10)), 256)
+        # round(): 21.3 * 10 is 212.999..., which int() would send as 21.2.
+        # Signed 16-bit like the status frames, so sub-zero setpoints work.
+        value = int(round(temp * 10)) & 0xFFFF
+        msb, lsb = value >> 8, value & 0xFF
         await self.writer(
             f"[136,1,{self.node.address},{self.unit},{self._preset},{msb},{lsb}]"
         )
@@ -224,6 +237,10 @@ class SensUnit(BaseUnit):
 
     def get_preset(self) -> int:
         return self._preset
+
+    def get_sensor_type(self) -> str:
+        """'temperature', 'ph', 'lux' or 'ampere'."""
+        return SENSOR_TYPES.get(self.sensor_type, "temperature")
 
 
 class DimUnit(BaseUnit):
@@ -305,8 +322,11 @@ class SwitchUnit(BaseUnit):
 
 
 class DuoswitchUnit(BaseUnit):
+    """Motor. State: 0 idle (position unknown, e.g. stopped half-way),
+    1 closed, 2 open, 3 closing, 4 opening."""
+
     _unitType: int = 8
-    _state: int = 1
+    _state: int = 0
 
     async def handlePacket(self, packet: BaseMessage) -> None:
         if isinstance(packet, EV_UNITDUOSWITCHSTATUS_0):
@@ -324,10 +344,13 @@ class DuoswitchUnit(BaseUnit):
             return True
         return False
 
-    def is_closed(self) -> bool:
+    def is_closed(self) -> bool | None:
+        """True closed, False open or moving, None when the position is unknown."""
         if self._state == 1:
             return True
-        return False
+        if self._state in (2, 3, 4):
+            return False
+        return None
 
     async def open(self) -> None:
         """Move up."""
@@ -345,8 +368,62 @@ class DuoswitchUnit(BaseUnit):
 
 
 class VirtualUnit(BaseUnit):
+    """Virtual unit. Stateful: a press ([168,2]) toggles the stored bit.
+
+    Garage tracer (2026-11-23) and Studio's live bus: the unit answers a press,
+    or a binding that sets it, with [69,0,node,unit,3,<new state>]. Event 2 is
+    the answer to [168,3] ("set"), which does not move the bit a press toggles,
+    and a status poll of a virtual is not reliable once the unit has answered
+    for itself. So: event 3 is the truth; polls only seed the value until the
+    first event-3 answer of this connection.
+    """
+
     _unitType: int = 7
     _status: int = 0
+    _learned: bool = False  # an event-3 answer arrived on this connection
+    is_mood: bool = False
+
+    async def handlePacket(self, packet: BaseMessage) -> None:
+        if isinstance(packet, EV_UNITCONTROLSTATUS_0):
+            if not self._learned:
+                await self._update({"status": packet.status})
+            return
+        if isinstance(packet, EV_UNITMACROCOMMAND_0):
+            if packet.event == 3:
+                self._learned = True
+                await self._update({"status": 1 if packet.state else 0})
+            elif packet.event != 2:
+                # Other events: no tracer evidence either way, keep the old
+                # behaviour (follow the state they carry).
+                await self._update({"status": packet.state})
+            return
+        await super().handlePacket(packet)
+
+    async def disable(self) -> None:
+        # A new connection starts from a fresh poll again.
+        self._learned = False
+        await super().disable()
+
+    def is_on(self) -> bool:
+        # Control units report 2 = error (check failed with its timer running).
+        return self._status == 1
+
+    def is_error(self) -> bool:
+        return self._status == 2
+
+    async def press(self) -> None:
+        """Short press (function 2, Puls): toggles the virtual and fires its
+        bindings / mood, exactly like a button on the bus."""
+        await self.writer(f"[168,2,{self.node.address},{self.unit}]")
+
+
+class ControlUnit(VirtualUnit):
+    """Control unit (an input: button, PIR, contact). Unlike a virtual, every
+    event carries the input's real state (E02 "short press + state" is what
+    detectors use), and its status poll is the normal status. Status 2 means
+    error (check failed with its timer running)."""
+
+    _unitType: int = 3
 
     async def handlePacket(self, packet: BaseMessage) -> None:
         if isinstance(packet, EV_UNITCONTROLSTATUS_0):
@@ -355,22 +432,4 @@ class VirtualUnit(BaseUnit):
         if isinstance(packet, EV_UNITMACROCOMMAND_0):
             await self._update({"status": packet.state})
             return
-        await super().handlePacket(packet)
-
-    def is_on(self) -> bool:
-        if self._status == 0:
-            return False
-        return True
-
-
-class ControlUnit(VirtualUnit):
-    _unitType: int = 3
-    _state: int = 0
-
-    def reverse(self) -> None:
-        if self._state == 0:
-            self._state = 1
-        else:
-            self._state = 0
-
-    pass
+        await BaseUnit.handlePacket(self, packet)

@@ -27,9 +27,17 @@ CONNECT_TIMEOUT: Final = 10
 JSON_TIMEOUT: Final = 10
 LOAD_NODE_TIMEOUT: Final = 60
 LOAD_UNIT_TIMEOUT: Final = 120
+# Heartbeat like the old Duotecno software (and Studio's live bus): ping after
+# 10 s without any received data, give the link up after 30 s of silence.
+HB_BUSEMPTY: Final = 10
 HB_TIMEOUT: Final = 20
-HB_BUSEMPTY: Final = 60
-HB_INITIAL_DELAY: Final = 30
+HB_INITIAL_DELAY: Final = 10
+# Pause between commands to the bus (switch, dim, ...). Status requests are
+# sent without pause: Home's gateway answered all 1580 units in 1.7 s
+# (read-only probe 2026-12-02), where a 0.2 s pace took over 5 minutes.
+COMMAND_PACE: Final = 0.1
+# After the status sweep, units that did not answer are shown anyway.
+SWEEP_GRACE: Final = 5
 # Reconnect backoff: first retry after RECONNECT_MIN_DELAY seconds, doubling up
 # to RECONNECT_MAX_DELAY, and it never gives up until disconnect() is called.
 RECONNECT_MIN_DELAY: Final = 5
@@ -312,15 +320,23 @@ class PyDuotecno:
     def _map_json_unit_type(self, unit_type: str) -> type[BaseUnit]:
         unit_type_map: dict[str, type[BaseUnit]] = {
             "Relais": SwitchUnit,
+            "Switch": SwitchUnit,
             "Sens": SensUnit,
+            "Sensor": SensUnit,
             "Dimmer": DimUnit,
             "Motor": DuoswitchUnit,
+            "Duoswitch": DuoswitchUnit,
             "Virtual": VirtualUnit,
             "Control": ControlUnit,
         }
         unit_class = unit_type_map.get(unit_type)
         if unit_class is None:
-            self._log.warning(f"Unhandled unitType: {unit_type}")
+            # Audio, TX, AV matrix ...: no Home Assistant entity. Say so once
+            # per type, not once per unit.
+            logged = self.__dict__.setdefault("_logged_unit_types", set())
+            if unit_type not in logged:
+                logged.add(unit_type)
+                self._log.info("Unit type %r is not supported; its units are skipped", unit_type)
             return BaseUnit
         return unit_class
 
@@ -372,6 +388,9 @@ class PyDuotecno:
         devices = self._extract_json_devices(data)
         normalized_devices: list[dict[str, Any]] = []
         for idx, device in enumerate(devices):
+            if device.get("disabled"):
+                # Disabled in the configuration: not on the bus, never answers.
+                continue
             units = self._json_device_value(device, "units", "device_units", default=[])
             node_type = self._map_json_node_type(
                 self._json_device_value(
@@ -423,6 +442,7 @@ class PyDuotecno:
                 softwareVersion=software_version,
                 writer=self.write,
                 pwaiter=self.waitForPacket,
+                connected=lambda: self.connected,
             )
 
             for idx2, unit in enumerate(units):
@@ -456,7 +476,7 @@ class PyDuotecno:
                 device_class = str(
                     self._json_unit_value(unit, "device_class", "deviceClass", default="")
                 )
-                self.nodes[address].units[unit_address] = u(
+                new_unit = u(
                     self.nodes[address],
                     name=unit_name,
                     friendly_name=friendly_name or None,
@@ -464,6 +484,17 @@ class PyDuotecno:
                     device_class=device_class,
                     writer=self.nodes[address].writer,
                 )
+                if isinstance(new_unit, SensUnit):
+                    config = self._json_unit_value(unit, "unitConfig", "unit_config", default="")
+                    try:
+                        new_unit.sensor_type = self._parse_json_int(
+                            f"0x{config}" if isinstance(config, str) and config and not config.startswith("0x") else config
+                        ) & 3
+                    except ValueError:
+                        pass
+                if isinstance(new_unit, VirtualUnit):
+                    new_unit.is_mood = bool(self._json_unit_value(unit, "isMood", default=False))
+                self.nodes[address].units[unit_address] = new_unit
                 normalized_device["units"].append(
                     {
                         "unit_name": unit_name,
@@ -475,6 +506,7 @@ class PyDuotecno:
                         "floor": str(self._json_unit_value(unit, "floor", default="")),
                         "building": str(self._json_unit_value(unit, "building", default="")),
                         "visible_in_apps": True,
+                        "is_mood": bool(self._json_unit_value(unit, "isMood", default=False)),
                     }
                 )
             self.nodes[address].isLoaded.set()
@@ -485,15 +517,24 @@ class PyDuotecno:
         self.json = {"devices": normalized_devices}
 
     async def requestStatus(self) -> None:
+        """Ask every unit for its status. Each unit turns available as soon as
+        its own answer arrives; the rest after SWEEP_GRACE seconds."""
+        started = time.monotonic()
+        count = 0
         try:
             for node in list(self.nodes.values()):
                 for unit in node.get_units():
-                    self._log.debug(f"Unit: {unit}")
                     await unit.requestStatus()
-                    await asyncio.sleep(0.1)
+                    count += 1
+                    if count % 100 == 0:
+                        await asyncio.sleep(0)  # let the reader keep up
+            await asyncio.sleep(SWEEP_GRACE)
         except ConnectionError:
             # The link dropped mid-way; the reconnect loop will run this again.
             return
+        self._log.info(
+            "Status sweep of %d units done in %.1fs", count, time.monotonic() - started
+        )
         await self.enableAllUnits()
 
     async def scanWithBus(self, skipLoad: bool = False, testOnly: bool = False) -> None:
@@ -531,7 +572,7 @@ class PyDuotecno:
         if writer.transport.is_closing():
             self._connection_lost("socket closing")
             raise ConnectionError("Connection to Duotecno gateway is closing")
-        self._log.debug(f"TX: {msg}")
+        self._log.debug("TX: %s", msg)
         await self.sendQueue.put(msg)
 
     async def _writeTask(self) -> None:
@@ -546,7 +587,8 @@ class PyDuotecno:
             except (OSError, RuntimeError) as err:
                 self._connection_lost(f"write failed: {err!r}")
                 return
-            await asyncio.sleep(0.1)
+            if not msg.startswith("[209,3,"):
+                await asyncio.sleep(COMMAND_PACE)
 
     async def _loadTaskNodes(self) -> None:
         while len(self.nodes) < 1:
@@ -613,7 +655,7 @@ class PyDuotecno:
             if tmp == "":
                 # Empty line: ignore it (this used to stop the reader for good).
                 continue
-            self._log.debug(f'RX: "{tmp}"')
+            self._log.debug('RX: "%s"', tmp)
             self.nextHeartbeat = time.time() + HB_BUSEMPTY
             if tmp == "72,1" or tmp.startswith("72,1,"):
                 # Heartbeat reply: signal it straight away so a busy receive
@@ -666,7 +708,7 @@ class PyDuotecno:
         while True:
             pc = await queue.get()
             try:
-                self._log.debug(f"WX: {pc}")
+                self._log.debug("WX: %s", pc)
                 await self._handlePacket(pc)
             except asyncio.CancelledError:
                 raise
@@ -700,6 +742,7 @@ class PyDuotecno:
                     softwareVersion=None,
                     writer=self.write,
                     pwaiter=self.waitForPacket,
+                    connected=lambda: self.connected,
                 )
                 # await self.nodes[packet.cls.address].load()
             return

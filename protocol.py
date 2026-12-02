@@ -86,7 +86,7 @@ class Packet:
     def __post_init__(self) -> None:
         """fill in the command name, make the subsclass."""
         try:
-            self.cmdName = MsgType(self.cmdCode).name
+            self.cmdName = _enum_name(MsgType, self.cmdCode)
         except ValueError:
             self.cmdName = "UNKNOWN"
         self.data = collections.deque(self.data)
@@ -229,7 +229,7 @@ class EV_NODEDATABASEINFO_1(BaseMessage):
         self.nodeName = "".join([chr(data.popleft()) for _i in range(data.popleft())])
         self.numUnits = data.popleft()
         self.nodeType = NodeType(data.popleft())
-        self.nodeTypeName = NodeType(self.nodeType).name
+        self.nodeTypeName = _enum_name(NodeType, self.nodeType)
         self.flags = data.popleft()
 
 
@@ -270,7 +270,7 @@ class EV_NODEDATABASEINFO_2(BaseMessage):
         self.lunit = data.popleft()
         self.unitName = "".join([chr(data.popleft()) for _i in range(data.popleft())])
         self.unitType = data.popleft()
-        self.unitTypeName = UnitType(self.unitType).name
+        self.unitTypeName = _enum_name(UnitType, self.unitType)
         self.unitFlags = data.popleft()
 
 
@@ -291,7 +291,7 @@ class EV_UNITSWITCHSTATUS_0(BaseNodeUnitTypeMessage):
         # config, reserved
         data.popleft()
         self.state = data.popleft()
-        self.stateName = SwitchStatus(self.state).name
+        self.stateName = _enum_name(SwitchStatus, self.state)
 
 
 class EV_UNITDIMSTATUS_0(BaseNodeUnitTypeMessage):
@@ -304,7 +304,7 @@ class EV_UNITDIMSTATUS_0(BaseNodeUnitTypeMessage):
         # config, reserved
         data.popleft()
         self.state = data.popleft()
-        self.stateName = SwitchStatus(self.state).name
+        self.stateName = _enum_name(SwitchStatus, self.state)
         self.dimValue = data.popleft()
 
 
@@ -327,7 +327,7 @@ class EV_UNITDUOSWITCHSTATUS_0(BaseNodeUnitTypeMessage):
         # config, reserved
         data.popleft()
         self.state = data.popleft()
-        self.stateName = DuoswitchStatus(self.state).name
+        self.stateName = _enum_name(DuoswitchStatus, self.state)
 
 
 @final
@@ -475,4 +475,4 @@ class EV_UNITCONTROLSTATUS_0(BaseNodeUnitTypeMessage):
         # config ignore
         data.popleft()
         self.status = data.popleft()
-        self.statusName = ControLStatus(self.status).name
+        self.statusName = _enum_name(ControLStatus, self.status)
