@@ -75,6 +75,13 @@ PNP_GAP: Final = 15  # silence this long = it stopped announcing
 PNP_REACK_AFTER: Final = 600  # at most one acknowledgement per module per 10 min
 # Reconnect backoff: first retry after RECONNECT_MIN_DELAY seconds, doubling up
 # to RECONNECT_MAX_DELAY, and it never gives up until disconnect() is called.
+# Master-task state ([213,6] -> [66,6,state], also pushed): Studio dt5001.
+MASTER_STATES: Final = {
+    0: "Online idle",
+    1: "Plug and play busy",
+    2: "Browse busy",
+    3: "Update database busy",
+}
 # Longest wait for one reply to a request ([209,1/2], [209,5], login, ...).
 WAIT_TIMEOUT: Final = 10
 RECONNECT_MIN_DELAY: Final = 5
@@ -129,6 +136,9 @@ class PyDuotecno:
         # Prefix of every node/unit id. Defaults to "host:port"; a caller can
         # keep it fixed so ids survive a change of the gateway's address.
         self.installation_id: str | None = None
+        # Bus health: gateway identity (nodeinfo.json), master-task state.
+        self.gateway_info: dict[str, Any] | None = None
+        self.master_state: int | None = None
         # Plug-and-play watchdog (see PNP_STUCK_AFTER); can be switched off.
         self.pnp_watchdog = True
         self._pnp: dict[int, dict] = {}
@@ -623,6 +633,7 @@ class PyDuotecno:
         # area/floor assignment after entities are created.
         self.json = {"devices": normalized_devices}
         self.json_node_count = len(devices)
+        await self._load_gateway_info()
         await self._load_audio_names()
         await self._load_moods()
 
@@ -655,6 +666,65 @@ class PyDuotecno:
                 state,
             )
             await asyncio.sleep(DB_READY_POLL)
+
+    async def _load_gateway_info(self) -> None:
+        """Gateway identity and firmware from http://<host>:8080/nodeinfo.json."""
+        url = str(URL.build(scheme="http", host=self.host, port=8080).with_path("/nodeinfo.json"))
+        try:
+            info = await self.fetch_json(url)
+        except Exception as err:  # noqa: BLE001 - optional metadata
+            self._log.info("No gateway info from %s (%s)", url, err)
+            return
+        if isinstance(info, dict):
+            self.gateway_info = info
+            try:
+                gateway = self.nodes.get(int(str(info.get("logicalAddress", "0xfc")), 0))
+            except ValueError:
+                gateway = None
+            if gateway is not None:
+                gateway.softwareVersion = info.get("softwareVersion") or gateway.softwareVersion
+                gateway.productName = info.get("productName")
+
+    def _http_url(self, path: str) -> str:
+        return str(URL.build(scheme="http", host=self.host, port=8080).with_path(path))
+
+    async def fetch_schedules(self) -> list[dict[str, Any]] | None:
+        """The gateway's schedules (config/scheduling.json), read only."""
+        try:
+            data = await self.fetch_json(self._http_url("/config/download/scheduling.json"))
+        except Exception as err:  # noqa: BLE001
+            self._log.info("No schedules from the gateway (%s)", err)
+            return None
+        items = data.get("items") if isinstance(data, dict) else None
+        return items if isinstance(items, list) else None
+
+    async def fetch_schedule_tag(self) -> str | None:
+        """Change stamp of the schedules (/schedulecfg/tag): re-read on change."""
+        try:
+            data = await self.fetch_json(self._http_url("/schedulecfg/tag"))
+        except Exception:  # noqa: BLE001
+            return None
+        return str(data.get("tag")) if isinstance(data, dict) and data.get("tag") else None
+
+    async def fetch_firmware_feed(self, url: str | None = None) -> dict[str, Any] | None:
+        """Duotecno's public firmware feed (read only)."""
+        from .extras import FIRMWARE_FEED_URL
+
+        try:
+            data = await self.fetch_json(url or FIRMWARE_FEED_URL)
+        except Exception as err:  # noqa: BLE001
+            self._log.info("Firmware feed not reachable (%s)", err)
+            return None
+        return data if isinstance(data, dict) else None
+
+    async def request_master_state(self) -> int | None:
+        """Ask the gateway for its master-task state ([213,6], read only)."""
+        try:
+            frame = await self.waitForPacket("66,6", "[213,6]", timeout=PW_TIMEOUT)
+            self.master_state = int(str(frame).split(",")[2])
+        except (TimeoutError, ConnectionError, IndexError, ValueError):
+            pass
+        return self.master_state
 
     async def get_database_node_count(self) -> int | None:
         """How many nodes the gateway's own database holds ([209,0] ->
@@ -868,6 +938,29 @@ class PyDuotecno:
                     return
             await asyncio.sleep(1)
 
+    def _raw_bus_frame(self, frame: str) -> None:
+        """[122,1,node,unit,..,code,len,data]: note the sender as seen, and
+        pass button events (codes 1/2/3) on to the unit."""
+        parts = frame.split(",", 9)
+        if len(parts) < 9 or parts[1] != "1":
+            return
+        try:
+            node = self.nodes.get(int(parts[2]))
+        except ValueError:
+            return
+        if node is None:
+            return
+        node.last_seen = time.time()
+        if parts[7] in ("1", "2", "3"):
+            try:
+                f = [int(x) for x in frame.split(",")]
+                unit = node.units.get(f[3])
+            except ValueError:
+                return
+            handler = getattr(unit, "bus_event", None)
+            if handler is not None:
+                handler(f[7], f[9:9 + f[8]])
+
     def _pnp_announcement(self, frame: str) -> None:
         """Track [122,1,node,x,y,seq,hdr,39,len,type,H,M,L] announcements and
         acknowledge a module that has kept announcing for PNP_STUCK_AFTER s."""
@@ -965,6 +1058,7 @@ class PyDuotecno:
                 self.nextHeartbeat = time.monotonic() + HB_BUSEMPTY
                 if self.pnp_watchdog and ",39," in tmp:
                     self._pnp_announcement(tmp)
+                self._raw_bus_frame(tmp)
                 continue
             self._log.debug('RX: "%s"', tmp)
             self.nextHeartbeat = time.monotonic() + HB_BUSEMPTY
@@ -1030,6 +1124,11 @@ class PyDuotecno:
                 self._log.exception("Unhandled packet handler failure")
 
     async def _handlePacket(self, packet: Packet) -> None:
+        if packet.cmdCode == 66 and packet.method == 6 and packet.data:
+            # Master-task state ('B' 0x42), answer to [213,6] and pushed.
+            self.master_state = packet.data[0]
+            self._notify_connection(self.connected)
+            return
         if packet.cmdCode == 17:
             # [17,<code>,...] error reply. 0x80 database not ready, 0x83 unit
             # status unavailable: the sweep asks again.
@@ -1074,6 +1173,7 @@ class PyDuotecno:
                 # await self.nodes[packet.cls.address].load()
             return
         if hasattr(packet.cls, "address") and packet.cls.address in self.nodes:
+            self.nodes[packet.cls.address].last_seen = time.time()
             await self.nodes[packet.cls.address].handlePacket(packet.cls)
             return
         self._log.debug(f"Ignoring packet: {packet}")

@@ -59,6 +59,10 @@ class Node:
         self.isLoaded.clear()
         self.units = {}
         self.ignoredUnits = set()
+        # Wall-clock time (time.time()) of the last frame from this node.
+        self.last_seen: float | None = None
+        # Product name from the device itself (gateway: nodeinfo.json).
+        self.productName: str | None = None
         self._log.info(f"New node found: {self.name}")
 
     async def enable(self) -> None:

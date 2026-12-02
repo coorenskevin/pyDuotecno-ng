@@ -1,6 +1,7 @@
 from __future__ import annotations
 from typing import Awaitable, Callable, TYPE_CHECKING
 import logging
+import time
 from .protocol import (
     EV_UNITDUOSWITCHSTATUS_0,
     EV_UNITDIMSTATUS_0,
@@ -444,15 +445,59 @@ class ControlUnit(VirtualUnit):
     error (check failed with its timer running)."""
 
     _unitType: int = 3
+    # Duotecno's long-press threshold (binding reference: "Long (>= 0.8 s)").
+    LONG_PRESS = 0.8
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._event_listeners: list[Callable[[str], None]] = []
+        self._pressed_at: float | None = None
+
+    def on_event(self, callback: Callable[[str], None]) -> None:
+        """callback(event) for live input changes: "pressed", "released",
+        then "short_press" or "long_press" (held >= LONG_PRESS s)."""
+        self._event_listeners.append(callback)
+
+    def remove_event(self, callback: Callable[[str], None]) -> None:
+        try:
+            self._event_listeners.remove(callback)
+        except ValueError:
+            pass
 
     async def handlePacket(self, packet: BaseMessage) -> None:
         if isinstance(packet, EV_UNITCONTROLSTATUS_0):
-            await self._update({"status": packet.status})
+            await self._set_input(packet.status)
             return
         if isinstance(packet, EV_UNITMACROCOMMAND_0):
-            await self._update({"status": packet.state})
+            await self._set_input(packet.state)
             return
         await BaseUnit.handlePacket(self, packet)
+
+    async def _set_input(self, status: int) -> None:
+        # Only live changes are events: the first answer after a (re)connect
+        # (unit not yet available) just sets the state.
+        live = self._available
+        before = self._status
+        await self._update({"status": status})
+        if not live or status == before:
+            return
+        now = time.monotonic()
+        events: list[str] = []
+        if status == 1:
+            self._pressed_at = now
+            events.append("pressed")
+        elif status == 0 and before == 1:
+            events.append("released")
+            if self._pressed_at is not None:
+                held = now - self._pressed_at
+                events.append("long_press" if held >= self.LONG_PRESS else "short_press")
+            self._pressed_at = None
+        for event in events:
+            for callback in list(self._event_listeners):
+                try:
+                    callback(event)
+                except Exception:  # noqa: BLE001
+                    self._log.exception("Event listener failed for %s", self.name)
 
 
 class AudioExtUnit(BaseUnit):
