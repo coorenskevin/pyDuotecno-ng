@@ -123,10 +123,13 @@ class Node:
     async def load(self) -> None:
         self._log.debug(f"Node {self.name}: Requesting units")
         for i in range(self.numUnits):
-            await self.pwaiter(
-                f"64,2,{self.address},{i}",
-                f"[209,2,{self.address},{i}]",
-            )
+            try:
+                await self.pwaiter(
+                    f"64,2,{self.address},{i}",
+                    f"[209,2,{self.address},{i}]",
+                )
+            except TimeoutError:
+                self._log.warning("Node %s: no answer for unit %d", self.name, i)
 
     async def handlePacket(self, packet: BaseMessage) -> None:
         if isinstance(packet, EV_NODEDATABASEINFO_2):

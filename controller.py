@@ -75,6 +75,8 @@ PNP_GAP: Final = 15  # silence this long = it stopped announcing
 PNP_REACK_AFTER: Final = 600  # at most one acknowledgement per module per 10 min
 # Reconnect backoff: first retry after RECONNECT_MIN_DELAY seconds, doubling up
 # to RECONNECT_MAX_DELAY, and it never gives up until disconnect() is called.
+# Longest wait for one reply to a request ([209,1/2], [209,5], login, ...).
+WAIT_TIMEOUT: Final = 10
 RECONNECT_MIN_DELAY: Final = 5
 RECONNECT_MAX_DELAY: Final = 60
 
@@ -121,6 +123,12 @@ class PyDuotecno:
         self.receiveQueue = asyncio.Queue()
         self.sendQueue = asyncio.Queue()
         self._connection_listeners: list = []
+        # Auto-reconnect only after a first successful connect: a failure
+        # during connect() goes back to the caller (Home Assistant retries).
+        self._established = False
+        # Prefix of every node/unit id. Defaults to "host:port"; a caller can
+        # keep it fixed so ids survive a change of the gateway's address.
+        self.installation_id: str | None = None
         # Plug-and-play watchdog (see PNP_STUCK_AFTER); can be switched off.
         self.pnp_watchdog = True
         self._pnp: dict[int, dict] = {}
@@ -204,6 +212,7 @@ class PyDuotecno:
         waiter = self.packetWaiter
         if waiter is not None and not waiter.done():
             waiter.set_exception(ConnectionError("Connection to gateway closed"))
+            waiter.exception()  # mark retrieved: the waiting task may be gone
         writer = self.writer
         self.writer = None
         self.reader = None
@@ -220,8 +229,11 @@ class PyDuotecno:
         self.port = port
         self.password = password
         self._closing = False
+        self._established = False
         self.json_url = self._build_json_url(host)
         await self._do_connect(testOnly=testOnly, skipLoad=skipLoad)
+        if not testOnly:
+            self._established = True
 
     def _build_json_url(self, host: str) -> str:
         return str(
@@ -229,6 +241,23 @@ class PyDuotecno:
                 "/fs/download/config/nodedatabase.json"
             )
         )
+
+    def _supervise(self, task: asyncio.Task, name: str) -> asyncio.Task:
+        """A task that dies with an unexpected error must not leave a client
+        that looks connected but never updates: log it and reconnect."""
+
+        def done(t: asyncio.Task) -> None:
+            if t.cancelled():
+                return
+            err = t.exception()
+            if err is None:
+                return
+            self._log.error("Duotecno %s task crashed: %r", name, err, exc_info=err)
+            if name != "status":
+                self._connection_lost(f"{name} task crashed")
+
+        task.add_done_callback(done)
+        return task
 
     def _connection_lost(self, reason: str) -> None:
         """Called by any I/O task that notices the link is gone.
@@ -239,6 +268,9 @@ class PyDuotecno:
         if self._closing:
             return
         self.connectionOK.clear()
+        if not self._established:
+            # Still inside connect(): it fails and its caller decides.
+            return
         if self.reconnectTask is not None and not self.reconnectTask.done():
             return
         self._notify_connection(False)
@@ -305,27 +337,27 @@ class PyDuotecno:
         self.packetToWaitFor = None
         self.packetLock = asyncio.Lock()
         self.heartbeatReceived.clear()
-        self.nextHeartbeat = time.time() + HB_BUSEMPTY
+        self.nextHeartbeat = time.monotonic() + HB_BUSEMPTY
         self.receiveQueue = asyncio.Queue()
         self.sendQueue = asyncio.Queue()
         self.connectionOK.set()
-        self.readerTask = asyncio.create_task(self._readTask())
-        self.writerTask = asyncio.create_task(self._writeTask())
-        self.workTask = asyncio.create_task(self._handleTask())
+        self.readerTask = self._supervise(asyncio.create_task(self._readTask()), "reader")
+        self.writerTask = self._supervise(asyncio.create_task(self._writeTask()), "writer")
+        self.workTask = self._supervise(asyncio.create_task(self._handleTask()), "handler")
         try:
             passw = [str(ord(i)) for i in self.password]
             try:
-                await asyncio.wait_for(
-                    self.waitForPacket(
-                        "67,3,1",
-                        f"[214,3,{len(passw)},{','.join(passw)}]",
-                    ),
+                answer = await self.waitForPacket(
+                    "67,3",
+                    f"[214,3,{len(passw)},{','.join(passw)}]",
                     timeout=PW_TIMEOUT,
                 )
             except TimeoutError as e:
-                raise InvalidPassword(
-                    "Login handshake timed out — wrong password or unresponsive controller"
-                ) from e
+                # No answer at all: the gateway is busy or not a Duotecno
+                # gateway, not a wrong password (that is answered [67,3,0]).
+                raise TimeoutError("No login answer from the gateway") from e
+            if str(answer).split(",")[2:3] != ["1"]:
+                raise InvalidPassword("The gateway refused the password")
 
             if testOnly:
                 await self.disconnect()
@@ -351,10 +383,12 @@ class PyDuotecno:
             await self._teardown()
             raise
 
+        if not self.connectionOK.is_set():
+            raise ConnectionError("Connection lost during connect")
         self._log.info("Requesting unit status")
         self._notify_connection(True)
-        self.statusTask = asyncio.create_task(self.requestStatus())
-        self.hbTask = asyncio.create_task(self.heartbeatTask())
+        self.statusTask = self._supervise(asyncio.create_task(self.requestStatus()), "status")
+        self.hbTask = self._supervise(asyncio.create_task(self.heartbeatTask()), "heartbeat")
 
     async def fetch_json(self, url):
         timeout = aiohttp.ClientTimeout(total=JSON_TIMEOUT)
@@ -497,7 +531,7 @@ class PyDuotecno:
 
             self.nodes[address] = Node(
                 name=node_name,
-                installation_id=f"{self.host}:{self.port}",
+                installation_id=self.installation_id or f"{self.host}:{self.port}",
                 address=address,
                 index=idx,
                 nodeType=node_type,
@@ -556,6 +590,12 @@ class PyDuotecno:
                         ) & 3
                     except ValueError:
                         pass
+                if unit_address in self.nodes[address].units:
+                    self._log.warning(
+                        "nodedatabase.json lists unit %#04x of node %#04x twice; the last one is used",
+                        unit_address,
+                        address,
+                    )
                 if isinstance(new_unit, VirtualUnit):
                     new_unit.is_mood = bool(self._json_unit_value(unit, "isMood", default=False))
                     new_unit.user_adjustable = bool(
@@ -582,6 +622,7 @@ class PyDuotecno:
         # Store the normalized export for the HA wrapper, which uses it for
         # area/floor assignment after entities are created.
         self.json = {"devices": normalized_devices}
+        self.json_node_count = len(devices)
         await self._load_audio_names()
         await self._load_moods()
 
@@ -595,10 +636,10 @@ class PyDuotecno:
         deadline = time.monotonic() + DB_READY_TIMEOUT
         while True:
             try:
-                frame = await asyncio.wait_for(
-                    self.waitForPacket("64,5", "[209,5]"), timeout=PW_TIMEOUT
-                )
+                frame = await self.waitForPacket("64,5", "[209,5]", timeout=PW_TIMEOUT)
             except TimeoutError:
+                if not self.connectionOK.is_set():
+                    raise ConnectionError("Connection lost while waiting for the database")
                 self._log.debug("No database state reply; assuming ready")
                 return
             try:
@@ -614,6 +655,16 @@ class PyDuotecno:
                 state,
             )
             await asyncio.sleep(DB_READY_POLL)
+
+    async def get_database_node_count(self) -> int | None:
+        """How many nodes the gateway's own database holds ([209,0] ->
+        [64,0,n]). The gateway never updates nodedatabase.json itself, so a
+        higher count means nodes are missing from that export."""
+        try:
+            frame = await self.waitForPacket("64,0", "[209,0]", timeout=PW_TIMEOUT)
+            return int(str(frame).split(",")[2])
+        except (TimeoutError, ConnectionError, IndexError, ValueError):
+            return None
 
     async def _load_moods(self) -> None:
         """The gateway's config/moods.json (what the Duotecno apps use) marks
@@ -718,30 +769,46 @@ class PyDuotecno:
         except (ConnectionError, LoadFailure):
             # The link dropped mid-way; the reconnect loop will run this again.
             return
+        except Exception:  # noqa: BLE001
+            self._log.exception("Status sweep failed; showing units anyway")
         self._log.info(
             "Status sweep (%d requests) done in %.1fs", count, time.monotonic() - started
         )
         await self.enableAllUnits()
+
+    async def _request_nodes(self, count: int) -> None:
+        for i in range(count):
+            try:
+                await self.waitForPacket(f"64,1,{i}", f"[209,1,{i}]")
+            except (TimeoutError, ConnectionError):
+                self._log.warning("No answer for node %d of %d during the bus scan", i + 1, count)
 
     async def scanWithBus(self, skipLoad: bool = False, testOnly: bool = False) -> None:
         if testOnly:
             return
         # do we need to reload the modules?
         if not skipLoad:
+            self._bus_scanning = True
             await self.write("[209,5]")
             await self.write("[209,0]")
             try:
                 await asyncio.wait_for(self._loadTaskNodes(), timeout=LOAD_NODE_TIMEOUT)
                 self._log.info("Nodes discoverd")
-                for n in self.nodes.values():
-                    await n.load()
-                    await asyncio.sleep(0.1)
-                await asyncio.wait_for(self._loadTaskUnits(), timeout=LOAD_UNIT_TIMEOUT)
+
+                async def load_units() -> None:
+                    for n in list(self.nodes.values()):
+                        await n.load()
+                        await asyncio.sleep(0.1)
+                    await self._loadTaskUnits()
+
+                await asyncio.wait_for(load_units(), timeout=LOAD_UNIT_TIMEOUT)
                 self._log.info("Units discoverd")
             except TimeoutError as e:
                 raise LoadFailure(
                     "Timed out scanning nodes/units from bus"
                 ) from e
+            finally:
+                self._bus_scanning = False
 
     async def write(self, msg: str) -> None:
         """Queue a message for the gateway.
@@ -850,8 +917,8 @@ class PyDuotecno:
         self._log.info("Starting HB task")
         while True:
             # Only ping when the bus has been silent for HB_BUSEMPTY seconds.
-            while self.nextHeartbeat > time.time():
-                await asyncio.sleep(min(5, max(0.1, self.nextHeartbeat - time.time())))
+            while self.nextHeartbeat > time.monotonic():
+                await asyncio.sleep(min(5, max(0.1, self.nextHeartbeat - time.monotonic())))
             self.heartbeatReceived.clear()
             try:
                 self._log.debug("Sending heartbeat message")
@@ -863,7 +930,7 @@ class PyDuotecno:
             except (TimeoutError, OSError):
                 self._connection_lost("no heartbeat reply")
                 return
-            self.nextHeartbeat = time.time() + HB_BUSEMPTY
+            self.nextHeartbeat = time.monotonic() + HB_BUSEMPTY
 
     async def _readTask(self) -> None:
         """Reader task."""
@@ -895,12 +962,12 @@ class PyDuotecno:
             if tmp.startswith("122,"):
                 # Raw CAN/DALI frames tunnelled by the gateway: only the PnP
                 # announcements matter (watchdog), skip everything else.
-                self.nextHeartbeat = time.time() + HB_BUSEMPTY
+                self.nextHeartbeat = time.monotonic() + HB_BUSEMPTY
                 if self.pnp_watchdog and ",39," in tmp:
                     self._pnp_announcement(tmp)
                 continue
             self._log.debug('RX: "%s"', tmp)
-            self.nextHeartbeat = time.time() + HB_BUSEMPTY
+            self.nextHeartbeat = time.monotonic() + HB_BUSEMPTY
             if tmp == "72,1" or tmp.startswith("72,1,"):
                 # Heartbeat reply: signal it straight away so a busy receive
                 # queue can never make it look late.
@@ -924,11 +991,14 @@ class PyDuotecno:
         if received_parts[: len(expected_parts)] == expected_parts:
             if self.packetWaiter is not None and not self.packetWaiter.done():
                 self.packetWaiter.set_result(rpck)
-            return True
-        return False
+        # Every frame is handled, also while waiting for a specific reply:
+        # dropping the others lost live events (a switch pressed meanwhile).
+        return True
 
-    async def waitForPacket(self, pstr: str, msg: str | None = None) -> str | None:
-        """Wait for a certain packet.
+    async def waitForPacket(
+        self, pstr: str, msg: str | None = None, timeout: float = WAIT_TIMEOUT
+    ) -> str | None:
+        """Wait for a certain packet (raises TimeoutError after `timeout` s).
 
         Optionally send a message while holding the packet wait lock so fast
         replies cannot arrive before the waiter is installed.
@@ -940,7 +1010,7 @@ class PyDuotecno:
             try:
                 if msg is not None:
                     await self.write(msg)
-                return await waiter
+                return await asyncio.wait_for(waiter, timeout)
             finally:
                 if self.packetWaiter is waiter:
                     self.packetWaiter = None
@@ -977,14 +1047,20 @@ class PyDuotecno:
             return
         if isinstance(packet.cls, EV_NODEDATABASEINFO_0):
             self.numNodes = packet.cls.numNode
-            for i in range(packet.cls.numNode):
-                await self.waitForPacket(f"64,1,{i}", f"[209,1,{i}]")
+            if not getattr(self, "_bus_scanning", False):
+                return  # a count query, not a scan: nothing to enumerate
+            # Ask for each node in a separate task: waiting for replies inside
+            # the handler task would block every other packet meanwhile.
+            task = asyncio.create_task(self._request_nodes(packet.cls.numNode))
+            self._node_tasks = getattr(self, "_node_tasks", set())
+            self._node_tasks.add(task)
+            task.add_done_callback(self._node_tasks.discard)
             return
         if isinstance(packet.cls, EV_NODEDATABASEINFO_1):
             if packet.cls.address not in self.nodes:
                 self.nodes[packet.cls.address] = Node(
                     name=packet.cls.nodeName,
-                    installation_id=f"{self.host}:{self.port}",
+                    installation_id=self.installation_id or f"{self.host}:{self.port}",
                     address=packet.cls.address,
                     index=packet.cls.index,
                     nodeType=packet.cls.nodeType,

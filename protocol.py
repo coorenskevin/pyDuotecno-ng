@@ -3,6 +3,7 @@ from typing import final, Deque
 from enum import Enum, unique
 from dataclasses import dataclass, field
 import collections
+import logging
 import sys
 import json
 
@@ -95,7 +96,7 @@ class Packet:
             self.cls = tmp(self.data)
             # self.data should be empty once the message consumed it
             if len(self.data) != 0:
-                print(f"ERROR!!! Not all data consumed: {self}")
+                logging.getLogger("pyduotecno").debug("Not all data consumed: %s", self)
         else:
             self.cls = None
 

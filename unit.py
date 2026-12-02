@@ -107,9 +107,10 @@ class BaseUnit:
             # Any status from the unit itself proves it is reachable: show it
             # straight away instead of waiting for the whole sweep to finish.
             data = {**data, "available": True}
+        missing = object()
         for key, new_val in data.items():
-            cur_val = getattr(self, f"_{key}", None)
-            if cur_val is None or cur_val != new_val:
+            cur_val = getattr(self, f"_{key}", missing)
+            if cur_val is missing or cur_val != new_val:
                 setattr(self, f"_{key}", new_val)
                 changed = True
         if changed:
@@ -238,6 +239,15 @@ class SensUnit(BaseUnit):
 
     def get_preset(self) -> int:
         return self._preset
+
+    def get_setpoints(self) -> dict[str, float | None]:
+        """Setpoint of every preset (the thermostat switches between them)."""
+        return {
+            "sun": self._setp_sun,
+            "half_sun": self._setp_hsun,
+            "moon": self._setp_moon,
+            "half_moon": self._setp_hmoon,
+        }
 
     def get_sensor_type(self) -> str:
         """'temperature', 'ph', 'lux' or 'ampere'."""
