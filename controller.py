@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 import asyncio
+import contextlib
 import logging
 import time
 from typing import Any, Final
@@ -28,7 +29,11 @@ LOAD_NODE_TIMEOUT: Final = 60
 LOAD_UNIT_TIMEOUT: Final = 120
 HB_TIMEOUT: Final = 20
 HB_BUSEMPTY: Final = 60
-RECONNECT_TIMEOUT: Final = 180
+HB_INITIAL_DELAY: Final = 30
+# Reconnect backoff: first retry after RECONNECT_MIN_DELAY seconds, doubling up
+# to RECONNECT_MAX_DELAY, and it never gives up until disconnect() is called.
+RECONNECT_MIN_DELAY: Final = 5
+RECONNECT_MAX_DELAY: Final = 60
 
 
 class PyDuotecno:
@@ -41,17 +46,19 @@ class PyDuotecno:
 
     writer: asyncio.StreamWriter | None = None
     reader: asyncio.StreamReader | None = None
-    readerTask: asyncio.Task[None]
-    hbTask: asyncio.Task[None]
-    workTask: asyncio.Task[None]
-    writerTask: asyncio.Task[None]
-    receiveQueue: asyncio.PriorityQueue
+    readerTask: asyncio.Task[None] | None = None
+    hbTask: asyncio.Task[None] | None = None
+    workTask: asyncio.Task[None] | None = None
+    writerTask: asyncio.Task[None] | None = None
+    statusTask: asyncio.Task[None] | None = None
+    reconnectTask: asyncio.Task[None] | None = None
+    receiveQueue: asyncio.Queue[Packet]
     sendQueue: asyncio.Queue[str]
     connectionOK: asyncio.Event
     heartbeatReceived: asyncio.Event
-    nextHeartbeat: int
+    nextHeartbeat: float
     packetToWaitFor: str | None = None
-    packetWaiter: asyncio.Future[None] | None
+    packetWaiter: asyncio.Future[None] | None = None
     packetLock: asyncio.Lock
     nodes: dict[int, Node]
     host: str
@@ -63,6 +70,18 @@ class PyDuotecno:
 
     def __init__(self) -> None:
         self.nodes = {}
+        self._log = logging.getLogger("pyduotecno")
+        self._closing = False
+        self.connectionOK = asyncio.Event()
+        self.heartbeatReceived = asyncio.Event()
+        self.packetLock = asyncio.Lock()
+        self.receiveQueue = asyncio.Queue()
+        self.sendQueue = asyncio.Queue()
+
+    @property
+    def connected(self) -> bool:
+        """True while a logged-in connection to the gateway is up."""
+        return self.connectionOK.is_set() and self.writer is not None
 
     def get_json(self) -> None | dict[str, Any]:
         if self.json is None:
@@ -87,24 +106,46 @@ class PyDuotecno:
             await node.disable()
 
     async def disconnect(self) -> None:
+        """Close the connection for good: no automatic reconnect after this."""
         self._log.debug("Disconnecting")
-        connection_ok = getattr(self, "connectionOK", None)
-        if connection_ok is not None:
-            connection_ok.clear()
-
-        for task_name in ("readerTask", "hbTask", "workTask", "writerTask"):
-            task = getattr(self, task_name, None)
-            if task is None:
-                continue
-            if task.cancel():
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-        if self.writer:
-            self.writer.close()
-            await self.writer.wait_closed()
+        self._closing = True
+        task = self.reconnectTask
+        self.reconnectTask = None
+        if task is not None and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+            await asyncio.wait([task])
+        await self._teardown()
         self._log.debug("Disconnecting Finished")
+
+    async def _teardown(self) -> None:
+        """Stop the I/O tasks and close the socket, without giving up.
+
+        Safe to call from one of the I/O tasks itself: the current task is
+        never cancelled or awaited (awaiting yourself raises RuntimeError,
+        which is what used to kill the old reconnect logic).
+        """
+        self.connectionOK.clear()
+        current = asyncio.current_task()
+        pending: list[asyncio.Task[None]] = []
+        for task_name in ("readerTask", "hbTask", "workTask", "writerTask", "statusTask"):
+            task = getattr(self, task_name, None)
+            setattr(self, task_name, None)
+            if task is None or task is current or task.done():
+                continue
+            task.cancel()
+            pending.append(task)
+        if pending:
+            await asyncio.wait(pending)
+        waiter = self.packetWaiter
+        if waiter is not None and not waiter.done():
+            waiter.set_exception(ConnectionError("Connection to gateway closed"))
+        writer = self.writer
+        self.writer = None
+        self.reader = None
+        if writer is not None:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(writer.wait_closed(), timeout=5)
 
     async def connect(
         self, host: str, port: int, password: str, testOnly: bool = False, skipLoad: bool = False
@@ -113,6 +154,7 @@ class PyDuotecno:
         self.host = host
         self.port = port
         self.password = password
+        self._closing = False
         self.json_url = self._build_json_url(host)
         await self._do_connect(testOnly=testOnly, skipLoad=skipLoad)
 
@@ -123,76 +165,127 @@ class PyDuotecno:
             )
         )
 
-    async def _reconnect(self):
-        await self.disconnect()
+    def _connection_lost(self, reason: str) -> None:
+        """Called by any I/O task that notices the link is gone.
+
+        Never awaits the teardown itself: it hands the work to one separate
+        reconnect task so the calling task can simply return.
+        """
+        if self._closing:
+            return
+        self.connectionOK.clear()
+        if self.reconnectTask is not None and not self.reconnectTask.done():
+            return
+        self._log.warning(
+            "Connection to Duotecno gateway %s:%s lost (%s); reconnecting",
+            self.host,
+            self.port,
+            reason,
+        )
+        self.reconnectTask = asyncio.create_task(self._reconnect_loop())
+
+    async def _reconnect_loop(self) -> None:
+        """Reconnect until it works or disconnect() is called. Never gives up."""
+        await self._teardown()
         await self.disableAllUnits()
-        await asyncio.sleep(RECONNECT_TIMEOUT)
-        await self.continuously_check_connection()
+        delay = RECONNECT_MIN_DELAY
+        attempt = 0
+        while not self._closing:
+            await asyncio.sleep(delay)
+            attempt += 1
+            try:
+                await self._do_connect(skipLoad=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:  # noqa: BLE001 - keep retrying on anything
+                self._log.info(
+                    "Reconnect attempt %d to %s:%s failed (%s: %s); next try in %ss",
+                    attempt,
+                    self.host,
+                    self.port,
+                    type(err).__name__,
+                    err,
+                    min(delay * 2, RECONNECT_MAX_DELAY),
+                )
+                await self._teardown()
+                delay = min(delay * 2, RECONNECT_MAX_DELAY)
+                continue
+            if not self.connectionOK.is_set():
+                # Dropped again between login and here; go round once more.
+                await self._teardown()
+                continue
+            self._log.info(
+                "Reconnected to Duotecno gateway %s:%s after %d attempt(s)",
+                self.host,
+                self.port,
+                attempt,
+            )
+            return
 
     async def _do_connect(self, testOnly: bool = False, skipLoad: bool = False) -> None:
+        # On a reconnect (skipLoad) the node/unit objects are kept: Home
+        # Assistant entities hold references to them, so replacing them would
+        # leave every entity listening to objects that never update again.
+        reuse_nodes = skipLoad and bool(self.nodes)
         if not skipLoad:
             self.nodes = {}
-        self._log = logging.getLogger("pyduotecno")
-        # Try to connect
-        self._log.debug("Try to connect")
-        try:
-            self.reader, self.writer = await asyncio.wait_for(
-                asyncio.open_connection(self.host, self.port),
-                timeout=CONNECT_TIMEOUT,
-            )
-        except (ConnectionError, TimeoutError, asyncio.TimeoutError):
-            raise
-        # events
-        self.connectionOK = asyncio.Event()
-        self.heartbeatReceived = asyncio.Event()
-        self.packetWaiter = None
-        self.packetLock = asyncio.Lock()
-        # at this point the connection should be ok
+        self._log.debug("Try to connect to %s:%s", self.host, self.port)
+        self.reader, self.writer = await asyncio.wait_for(
+            asyncio.open_connection(self.host, self.port),
+            timeout=CONNECT_TIMEOUT,
+        )
         self._log.debug("Connection established")
-        self.connectionOK.set()
+        self.packetWaiter = None
+        self.packetToWaitFor = None
+        self.packetLock = asyncio.Lock()
         self.heartbeatReceived.clear()
-        self.nextHeartbeat = int(time.time()) + HB_BUSEMPTY
-        # start the bus reading task
-        self.receiveQueue = asyncio.PriorityQueue()
+        self.nextHeartbeat = time.time() + HB_BUSEMPTY
+        self.receiveQueue = asyncio.Queue()
         self.sendQueue = asyncio.Queue()
+        self.connectionOK.set()
         self.readerTask = asyncio.create_task(self._readTask())
         self.writerTask = asyncio.create_task(self._writeTask())
         self.workTask = asyncio.create_task(self._handleTask())
-        # send login info
-        passw = [str(ord(i)) for i in self.password]
-        # wait for the login to be ok
         try:
-            await asyncio.wait_for(
-                self.waitForPacket(
-                    "67,3,1",
-                    f"[214,3,{len(passw)},{','.join(passw)}]",
-                ),
-                timeout=PW_TIMEOUT,
-            )
-        except TimeoutError as e:
+            passw = [str(ord(i)) for i in self.password]
             try:
+                await asyncio.wait_for(
+                    self.waitForPacket(
+                        "67,3,1",
+                        f"[214,3,{len(passw)},{','.join(passw)}]",
+                    ),
+                    timeout=PW_TIMEOUT,
+                )
+            except TimeoutError as e:
+                raise InvalidPassword(
+                    "Login handshake timed out — wrong password or unresponsive controller"
+                ) from e
+
+            if testOnly:
                 await self.disconnect()
-            except Exception:
-                self._log.exception("Cleanup after login timeout failed; ignoring")
-            raise InvalidPassword(
-                "Login handshake timed out — wrong password or unresponsive controller"
-            ) from e
+                return
 
-        if testOnly:
-            await self.disconnect()
-            return
+            if not reuse_nodes:
+                self._log.info("Starting scan, json_url: %s", self.json_url)
+                try:
+                    await self.scanWithJSON(url=self.json_url, skipLoad=skipLoad, testOnly=testOnly)
+                except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                    self._log.error(f"Error fetching JSON, Using bus scan client error: {e}")
+                    self.json = None
+                    self.nodes = {}
+                    await self.scanWithBus(skipLoad=skipLoad, testOnly=testOnly)
+                except (ValueError, TypeError, KeyError) as e:
+                    self._log.error(f"Error parsing JSON scan data, Using bus scan: {e}")
+                    self.json = None
+                    self.nodes = {}
+                    await self.scanWithBus(skipLoad=skipLoad, testOnly=testOnly)
+        except BaseException:
+            await self._teardown()
+            raise
 
-        self._log.info("Starting scan, json_url: %s", self.json_url)
-        try:
-            await self.scanWithJSON(url=self.json_url, skipLoad=skipLoad, testOnly=testOnly)
-        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-            self._log.error(f"Error fetching JSON, Using bus scan client error: {e}")
-            self.json = None
-            await self.scanWithBus(skipLoad=skipLoad, testOnly=testOnly)
-        except (ValueError, TypeError, KeyError) as e:
-            self._log.error(f"Error parsing JSON scan data, Using bus scan: {e}")
-            self.json = None
-            await self.scanWithBus(skipLoad=skipLoad, testOnly=testOnly)
+        self._log.info("Requesting unit status")
+        self.statusTask = asyncio.create_task(self.requestStatus())
+        self.hbTask = asyncio.create_task(self.heartbeatTask())
 
     async def fetch_json(self, url):
         timeout = aiohttp.ClientTimeout(total=JSON_TIMEOUT)
@@ -390,16 +483,17 @@ class PyDuotecno:
         # Store the normalized export for the HA wrapper, which uses it for
         # area/floor assignment after entities are created.
         self.json = {"devices": normalized_devices}
-        self._log.info("Requesting unit status")
-        asyncio.create_task(self.requestStatus())
-        self.hbTask = asyncio.create_task(self.heartbeatTask())
 
     async def requestStatus(self) -> None:
-        for node in self.nodes.values():
-            for unit in node.get_units():
-                self._log.debug(f"Unit: {unit}")
-                await unit.requestStatus()
-                await asyncio.sleep(0.1)
+        try:
+            for node in list(self.nodes.values()):
+                for unit in node.get_units():
+                    self._log.debug(f"Unit: {unit}")
+                    await unit.requestStatus()
+                    await asyncio.sleep(0.1)
+        except ConnectionError:
+            # The link dropped mid-way; the reconnect loop will run this again.
+            return
         await self.enableAllUnits()
 
     async def scanWithBus(self, skipLoad: bool = False, testOnly: bool = False) -> None:
@@ -418,40 +512,41 @@ class PyDuotecno:
                 await asyncio.wait_for(self._loadTaskUnits(), timeout=LOAD_UNIT_TIMEOUT)
                 self._log.info("Units discoverd")
             except TimeoutError as e:
-                try:
-                    await self.disconnect()
-                except Exception:
-                    self._log.exception("Cleanup after load timeout failed; ignoring")
                 raise LoadFailure(
                     "Timed out scanning nodes/units from bus"
                 ) from e
-        # in case of skipload we do want to request the status again
-        self._log.info("Requesting unit status")
-        asyncio.create_task(self.requestStatus())
-        self.hbTask = asyncio.create_task(self.heartbeatTask())
 
     async def write(self, msg: str) -> None:
-        """Send a message."""
-        if not self.writer:
-            return
-        if self.writer.transport.is_closing():
-            await self._reconnect()
-            return
+        """Queue a message for the gateway.
+
+        Raises ConnectionError (an OSError) while the gateway is unreachable,
+        so a Home Assistant service call fails visibly instead of silently.
+        """
+        writer = self.writer
+        if writer is None or not self.connectionOK.is_set():
+            raise ConnectionError(
+                f"Not connected to Duotecno gateway {getattr(self, 'host', '?')}:"
+                f"{getattr(self, 'port', '?')} (reconnecting)"
+            )
+        if writer.transport.is_closing():
+            self._connection_lost("socket closing")
+            raise ConnectionError("Connection to Duotecno gateway is closing")
         self._log.debug(f"TX: {msg}")
         await self.sendQueue.put(msg)
-        return
 
     async def _writeTask(self) -> None:
         while True:
-            try:
-                msg = await self.sendQueue.get()
-                msg = f"{msg}{chr(10)}"
-                self.writer.write(msg.encode())
-                await self.writer.drain()
-                await asyncio.sleep(0.1)
-            except ConnectionError:
-                await self._reconnect()
+            msg = await self.sendQueue.get()
+            writer = self.writer
+            if writer is None:
                 return
+            try:
+                writer.write(f"{msg}{chr(10)}".encode())
+                await writer.drain()
+            except (OSError, RuntimeError) as err:
+                self._connection_lost(f"write failed: {err!r}")
+                return
+            await asyncio.sleep(0.1)
 
     async def _loadTaskNodes(self) -> None:
         while len(self.nodes) < 1:
@@ -471,43 +566,13 @@ class PyDuotecno:
                     return
             await asyncio.sleep(1)
 
-    async def check_tcp_connection(self, timeout=3) -> bool:
-        """Check if a TCP connection can be established to the given host and port."""
-        self._log.debug("Checking connection...")
-        conn = asyncio.open_connection(self.host, self.port)
-        try:
-            reader, writer = await asyncio.wait_for(conn, timeout=timeout)
-            writer.close()
-            await writer.wait_closed()
-            return True
-        except (asyncio.TimeoutError, OSError):
-            # Could not connect within the timeout period or there was a network error
-            return False
-
-    async def continuously_check_connection(self) -> None:
-        """Continuously check for connection restoration and reconnect."""
-        self._log.info("Waiting for connection...")
-        while True:
-            connection_restored = await self.check_tcp_connection()
-            if connection_restored:
-                self._log.info("Connection to host restored, reconnecting.")
-                await self._do_connect(skipLoad=True)
-                break
-            else:
-                self._log.debug("Connection to host not yet restored, retrying...")
-                await asyncio.sleep(5)
-
     async def heartbeatTask(self) -> None:
-        await asyncio.sleep(30)
+        await asyncio.sleep(HB_INITIAL_DELAY)
         self._log.info("Starting HB task")
         while True:
-            # wait until the timer expire of 5 seconds
-            while self.nextHeartbeat > int(time.time()):
-                self._log.debug(
-                    f"Waiting until {self.nextHeartbeat} to send a HB ({time.time()})"
-                )
-                await asyncio.sleep(5)
-            # send the heartbeat
+            # Only ping when the bus has been silent for HB_BUSEMPTY seconds.
+            while self.nextHeartbeat > time.time():
+                await asyncio.sleep(min(5, max(0.1, self.nextHeartbeat - time.time())))
             self.heartbeatReceived.clear()
             try:
                 self._log.debug("Sending heartbeat message")
@@ -516,43 +581,54 @@ class PyDuotecno:
                     self.heartbeatReceived.wait(), timeout=HB_TIMEOUT
                 )
                 self._log.debug("Received heartbeat message")
-            except TimeoutError:
-                self._log.warning("Timeout on heartbeat, reconnecting")
-                await self._reconnect()
-                break
-            except asyncio.exceptions.CancelledError:
-                break
-        self._log.info("Stopping HB task")
+            except (TimeoutError, OSError):
+                self._connection_lost("no heartbeat reply")
+                return
+            self.nextHeartbeat = time.time() + HB_BUSEMPTY
 
     async def _readTask(self) -> None:
         """Reader task."""
-        while self.connectionOK.is_set() and self.reader:
+        while True:
+            reader = self.reader
+            if reader is None:
+                return
             try:
-                tmp2 = await self.reader.readline()
-            except ConnectionError:
-                await self._reconnect()
+                tmp2 = await reader.readline()
+            except ValueError:
+                # Line longer than the stream limit; the buffer was dropped.
+                self._log.warning("Discarded an over-long line from the gateway")
+                continue
+            except (OSError, asyncio.IncompleteReadError) as err:
+                self._connection_lost(f"read failed: {err!r}")
                 return
             if tmp2 == b"":
+                # EOF: the gateway closed the socket (restart, reboot, ...).
+                self._connection_lost("connection closed by gateway")
                 return
-            tmp3 = tmp2.decode()
-            tmp = tmp3.rstrip().replace("\x00", "")
+            tmp = tmp2.decode(errors="replace").rstrip().replace("\x00", "")
             if tmp.startswith("[") and tmp.endswith("]"):
                 tmp = tmp[1:-1]
             elif tmp.startswith("["):
                 tmp = tmp[1:]
             if tmp == "":
-                return
+                # Empty line: ignore it (this used to stop the reader for good).
+                continue
             self._log.debug(f'RX: "{tmp}"')
-            self.nextHeartbeat = int(time.time()) + HB_BUSEMPTY
+            self.nextHeartbeat = time.time() + HB_BUSEMPTY
+            if tmp == "72,1" or tmp.startswith("72,1,"):
+                # Heartbeat reply: signal it straight away so a busy receive
+                # queue can never make it look late.
+                self.heartbeatReceived.set()
             if await self._comparePacket(tmp):
                 p = tmp.split(",")
                 try:
                     pc = Packet(int(p[0]), int(p[1]), deque([int(_i) for _i in p[2:]]))
-                    await self.receiveQueue.put(pc)
-                # self._log.debug(f'QUEUE: "{pc}" {self.receiveQueue.qsize()}')
                 except Exception:
                     self._log.exception("Failed to parse packet: %s", tmp)
-            await asyncio.sleep(0.1)
+                    continue
+                # Plain FIFO: packets must be handled in the order they came
+                # in, or a quick on/off can end up applied as off/on.
+                self.receiveQueue.put_nowait(pc)
 
     async def _comparePacket(self, rpck: str) -> bool:
         if not self.packetToWaitFor:
@@ -586,14 +662,16 @@ class PyDuotecno:
 
     async def _handleTask(self) -> None:
         """handler task."""
-        while self.connectionOK.is_set() and self.receiveQueue:
+        queue = self.receiveQueue
+        while True:
+            pc = await queue.get()
             try:
-                pc = await self.receiveQueue.get()
                 self._log.debug(f"WX: {pc}")
                 await self._handlePacket(pc)
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 self._log.exception("Unhandled packet handler failure")
-            await asyncio.sleep(0.1)
 
     async def _handlePacket(self, packet: Packet) -> None:
         if packet.cls is None:
@@ -618,6 +696,8 @@ class PyDuotecno:
                     index=packet.cls.index,
                     nodeType=packet.cls.nodeType,
                     numUnits=packet.cls.numUnits,
+                    physicalAddress=None,
+                    softwareVersion=None,
                     writer=self.write,
                     pwaiter=self.waitForPacket,
                 )

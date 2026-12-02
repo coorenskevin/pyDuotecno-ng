@@ -77,6 +77,13 @@ class BaseUnit:
     def on_status_update(self, meth: Callable[[], Awaitable[None]]) -> None:
         self._on_status_update.append(meth)
 
+    def remove_status_update(self, meth: Callable[[], Awaitable[None]]) -> None:
+        """Unregister a callback added with on_status_update (no-op if absent)."""
+        try:
+            self._on_status_update.remove(meth)
+        except ValueError:
+            pass
+
     def __repr__(self) -> str:
         items = []
         for k, v in self.__dict__.items():
@@ -101,8 +108,13 @@ class BaseUnit:
                 setattr(self, f"_{key}", new_val)
                 changed = True
         if changed:
-            for m in self._on_status_update:
-                await m()
+            # Copy: a callback may unregister itself. One failing listener
+            # must not stop the others or the packet handler.
+            for m in list(self._on_status_update):
+                try:
+                    await m()
+                except Exception:
+                    self._log.exception("Status update callback failed for %s", self.name)
 
 
 class SensUnit(BaseUnit):
@@ -174,9 +186,8 @@ class SensUnit(BaseUnit):
         await self.writer(f"[136,3,{self.node.address},{self.unit},1]")
 
     async def set_temp(self, temp: float) -> None:
-        msb, lsb = divmod(temp * 10, 256)
-        msb = int(msb)
-        lsb = int(lsb)
+        # round(): 21.3 * 10 is 212.999..., which int() would send as 21.2
+        msb, lsb = divmod(int(round(temp * 10)), 256)
         await self.writer(
             f"[136,1,{self.node.address},{self.unit},{self._preset},{msb},{lsb}]"
         )
