@@ -417,6 +417,7 @@ class PyDuotecno:
 
         node_type_map = {
             "Std. Node": NodeType.Standard,
+            "LCD Node": NodeType.Gui,
             "Standard": NodeType.Standard,
             "Gateway": NodeType.Gateway,
             "Modem": NodeType.Modem,
