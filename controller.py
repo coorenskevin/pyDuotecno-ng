@@ -636,7 +636,6 @@ class PyDuotecno:
         await self._load_gateway_info()
         await self._load_audio_names()
         await self._load_moods()
-        await self._load_dali_groups()
 
     async def _wait_database_ready(self) -> None:
         """Wait until the gateway's unit database is ready ([64,5,2]).
@@ -736,49 +735,6 @@ class PyDuotecno:
             return int(str(frame).split(",")[2])
         except (TimeoutError, ConnectionError, IndexError, ValueError):
             return None
-
-    async def _load_dali_groups(self) -> None:
-        """DALI group membership per DALI Dim Master module, from the
-        gateway's config/daligroups.json (written by Duotecno Studio).
-
-        A 0x62 module maps unit n (0-63) to lamp short address n and unit
-        0x40+g to group g; which lamps are in a group is stored only in the
-        lamps and cannot be read through the module, hence the file:
-        {"version": 1, "modules": [{"node": "0x04", "lamps": {"0": [0, 3]}}]}
-        """
-        try:
-            data = await self.fetch_json(self._http_url("/fs/download/config/daligroups.json"))
-        except Exception:  # noqa: BLE001 - optional file
-            return
-        for module in (data.get("modules") if isinstance(data, dict) else None) or []:
-            try:
-                node = self.nodes.get(self._parse_json_int(module.get("node")))
-            except (TypeError, ValueError):
-                continue
-            if node is None:
-                continue
-            for number, unit in node.units.items():
-                if isinstance(unit, DimUnit):
-                    unit.dali_members, unit.dali_in_groups = [], []
-                    unit.dali_address = number if number < 0x40 else None
-                    unit.dali_group = number - 0x40 if 0x40 <= number < 0x50 else None
-            for address, groups in (module.get("lamps") or {}).items():
-                try:
-                    lamp = node.units.get(int(address))
-                except ValueError:
-                    continue
-                if not isinstance(lamp, DimUnit):
-                    continue
-                for g in groups or []:
-                    group = node.units.get(0x40 + int(g)) if 0 <= int(g) < 16 else None
-                    if isinstance(group, DimUnit) and group not in lamp.dali_in_groups:
-                        lamp.dali_in_groups.append(group)
-                        group.dali_members.append(lamp)
-            self._log.info(
-                "DALI groups for node %s: %d lamps in groups",
-                node.name,
-                sum(1 for u in node.units.values() if getattr(u, "dali_in_groups", None)),
-            )
 
     async def _load_moods(self) -> None:
         """The gateway's config/moods.json (what the Duotecno apps use) marks

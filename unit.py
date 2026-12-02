@@ -259,67 +259,18 @@ class DimUnit(BaseUnit):
     _unitType: int = 1
     _state: int = 0
     _value: int = 0
-    # DALI (only on a DALI Dim Master module listed in config/daligroups.json):
-    # a lamp has dali_address 0-63, a group unit dali_group 0-15. The module
-    # keeps lamp and group states apart, so a live change is mirrored: a group
-    # sets its member lamps, a lamp recomputes the groups it belongs to.
-    dali_address: int | None = None
-    dali_group: int | None = None
-    _dali_syncing: bool = False
-
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        self.dali_members: list[DimUnit] = []  # group unit: its lamps
-        self.dali_in_groups: list[DimUnit] = []  # lamp: its group units
 
     async def handlePacket(self, packet: BaseMessage) -> None:
-        live = self._available
-        before = (self._state, self._value)
         if isinstance(packet, EV_UNITDIMSTATUS_0):
             await self._update({"state": packet.state, "value": packet.dimValue})
-        elif isinstance(packet, EV_UNITMACROCOMMAND_0):
+            return
+        if isinstance(packet, EV_UNITMACROCOMMAND_0):
             if packet.event == 6:
                 await self._update({"state": packet.state})
             elif packet.event == 8:
                 await self._update({"value": calc_value(packet.code1, packet.code2)})
-        else:
-            await super().handlePacket(packet)
             return
-        if live and (self._state, self._value) != before:
-            await self._dali_propagate()
-
-    async def _dali_propagate(self) -> None:
-        if self._dali_syncing:
-            return
-        for lamp in self.dali_members:
-            await lamp._dali_mirror(self._state, self._value, origin=self)
-        for group in self.dali_in_groups:
-            await group._dali_recompute()
-
-    async def _dali_mirror(self, state: int, value: int, origin: DimUnit) -> None:
-        """Show the state its group was switched to (display only)."""
-        self._dali_syncing = True
-        try:
-            await self._update({"state": state, "value": value})
-        finally:
-            self._dali_syncing = False
-        for group in self.dali_in_groups:
-            if group is not origin:
-                await group._dali_recompute()
-
-    async def _dali_recompute(self) -> None:
-        """A group is on when any member lamp is on, at the highest level."""
-        if not self.dali_members:
-            return
-        on = [m for m in self.dali_members if m.is_on()]
-        update: dict[str, int] = {"state": 1 if on else 0}
-        if on:
-            update["value"] = max(m._value for m in on)
-        self._dali_syncing = True
-        try:
-            await self._update(update)
-        finally:
-            self._dali_syncing = False
+        await super().handlePacket(packet)
 
     def is_on(self) -> bool:
         if self._state == 0:
