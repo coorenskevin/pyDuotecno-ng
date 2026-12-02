@@ -61,6 +61,18 @@ DB_READY_TIMEOUT: Final = 300
 SWEEP_ROUNDS: Final = 3
 # Error codes in [17,<code>,...] that mean "ask again later".
 STATUS_RETRY_ERRORS: Final = {0x80, 0x83}
+# Plug-and-play watchdog. A "browse for physical nodes" (0xB8) puts every
+# module in PnP state 1: it re-announces its physical address (bus event 39,
+# tunnelled to us as [122,1,node,..,39,4,type,H,M,L]) every ~2.4 s until a
+# 0xBD with its own address clears it (node firmware, disassembled
+# 2026-12-02). A browse cut off before its acknowledgements leaves modules
+# announcing for ever (Home had 61 after 2026-11-30). A module still
+# announcing after PNP_STUCK_AFTER seconds is not part of a running browse
+# any more (those collect answers within seconds), so we acknowledge it:
+# the 0xBD only clears that module's PnP state.
+PNP_STUCK_AFTER: Final = 300
+PNP_GAP: Final = 15  # silence this long = it stopped announcing
+PNP_REACK_AFTER: Final = 600  # at most one acknowledgement per module per 10 min
 # Reconnect backoff: first retry after RECONNECT_MIN_DELAY seconds, doubling up
 # to RECONNECT_MAX_DELAY, and it never gives up until disconnect() is called.
 RECONNECT_MIN_DELAY: Final = 5
@@ -109,6 +121,9 @@ class PyDuotecno:
         self.receiveQueue = asyncio.Queue()
         self.sendQueue = asyncio.Queue()
         self._connection_listeners: list = []
+        # Plug-and-play watchdog (see PNP_STUCK_AFTER); can be switched off.
+        self.pnp_watchdog = True
+        self._pnp: dict[int, dict] = {}
 
     def on_connection_change(self, callback) -> None:
         """Register callback(connected: bool), called when the link goes down
@@ -786,6 +801,50 @@ class PyDuotecno:
                     return
             await asyncio.sleep(1)
 
+    def _pnp_announcement(self, frame: str) -> None:
+        """Track [122,1,node,x,y,seq,hdr,39,len,type,H,M,L] announcements and
+        acknowledge a module that has kept announcing for PNP_STUCK_AFTER s."""
+        try:
+            f = [int(x) for x in frame.split(",")]
+        except ValueError:
+            return
+        if len(f) < 13 or f[1] != 1 or f[7] != 39 or f[8] < 4:
+            return
+        phys = (f[10] << 16) | (f[11] << 8) | f[12]
+        if not 0 < phys < 0xFFFFFF:
+            return
+        now = time.monotonic()
+        entry = self._pnp.get(phys)
+        if entry is None or now - entry["last"] > PNP_GAP:
+            entry = {"first": now, "last": now, "count": 0, "acked": entry["acked"] if entry else 0.0}
+            self._pnp[phys] = entry
+        entry["last"] = now
+        entry["count"] += 1
+        if (
+            now - entry["first"] >= PNP_STUCK_AFTER
+            and entry["count"] >= 10
+            and now - entry["acked"] >= PNP_REACK_AFTER
+        ):
+            entry["acked"] = now
+            self._log.warning(
+                "Module %#04x (physical %06x) has been announcing itself for %d s "
+                "(left in plug-and-play by an interrupted browse); acknowledging it",
+                f[2],
+                phys,
+                int(now - entry["first"]),
+            )
+            ack = f"[245,1,0,255,255,255,96,189,3,{phys >> 16},{(phys >> 8) & 255},{phys & 255}]"
+            task = asyncio.get_running_loop().create_task(self._send_quietly(ack))
+            self._pnp_tasks = getattr(self, "_pnp_tasks", set())
+            self._pnp_tasks.add(task)
+            task.add_done_callback(self._pnp_tasks.discard)
+
+    async def _send_quietly(self, msg: str) -> None:
+        try:
+            await self.write(msg)
+        except ConnectionError:
+            pass
+
     async def heartbeatTask(self) -> None:
         await asyncio.sleep(HB_INITIAL_DELAY)
         self._log.info("Starting HB task")
@@ -834,9 +893,11 @@ class PyDuotecno:
                 # Empty line: ignore it (this used to stop the reader for good).
                 continue
             if tmp.startswith("122,"):
-                # Raw CAN/DALI frames tunnelled by the gateway (~26/s on Home
-                # even without subscribing): nothing for us, skip the parse.
+                # Raw CAN/DALI frames tunnelled by the gateway: only the PnP
+                # announcements matter (watchdog), skip everything else.
                 self.nextHeartbeat = time.time() + HB_BUSEMPTY
+                if self.pnp_watchdog and ",39," in tmp:
+                    self._pnp_announcement(tmp)
                 continue
             self._log.debug('RX: "%s"', tmp)
             self.nextHeartbeat = time.time() + HB_BUSEMPTY
