@@ -119,7 +119,8 @@ class BaseUnit:
 
 class SensUnit(BaseUnit):
     _unitType: int = 4
-    _state: int = 0
+    _control: int = 0  # thermostat switched on (1) or off (0)
+    _state: int = 0  # 0 idle, 1 heating, 2 cooling (0 while switched off)
     _preset: int = 0
     _cur_temp: float | None = None
     _setp_sun: float | None = None
@@ -138,6 +139,7 @@ class SensUnit(BaseUnit):
             packet, EV_UNITSENSSTATUS_1
         ):
             tmp: dict[str, str | int | float] = {}
+            tmp["control"] = packet.controlState
             if packet.controlState == 0:
                 tmp["state"] = 0
             else:
@@ -172,10 +174,6 @@ class SensUnit(BaseUnit):
             return
         await super().handlePacket(packet)
 
-    async def requestStatus(self) -> None:
-        # We should never do this for sensunits, as not all senseunits will work
-        pass
-
     async def set_preset(self, preset: int) -> None:
         await self.writer(f"[136,13,{self.node.address},{self.unit},{preset}]")
 
@@ -194,6 +192,14 @@ class SensUnit(BaseUnit):
 
     def get_state(self) -> int:
         return self._state
+
+    def is_control_on(self) -> bool:
+        """Thermostat switched on (it may still be idle at its setpoint)."""
+        return self._control != 0
+
+    def get_working_mode(self) -> float | None:
+        """HVAC working mode from extended status (1 heating, 2 cooling), if any."""
+        return self._working_mode
 
     def get_cur_temp(self) -> float | None:
         return self._cur_temp

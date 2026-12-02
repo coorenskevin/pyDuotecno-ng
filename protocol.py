@@ -385,6 +385,18 @@ class SensFanspeed(Enum):
     AUTO = 255
 
 
+def _enum_name(enum: type[Enum], value: int) -> str:
+    """Name of value in enum, or the number itself for values the enum lacks.
+
+    Status packets must never fail to parse just because a gateway sends a
+    value we have no name for.
+    """
+    try:
+        return enum(value).name
+    except ValueError:
+        return str(value)
+
+
 def sens_calc_value(msb: int, lsb: int) -> float:
     val = calc_value(msb, lsb)
     if (val & (1 << 15)) != 0:
@@ -410,13 +422,14 @@ class EV_UNITSENSSTATUS_0(BaseNodeUnitTypeMessage):
     def __init__(self, data: Deque[int]) -> None:
         super().__init__(data)
         self.config = data.popleft()
-        self.configName = SensType(self.config).name
+        # Low 2 bits are the sensor type; the rest are flags (Studio masks too).
+        self.configName = _enum_name(SensType, self.config & 3)
         self.controlState = data.popleft()
-        self.controlStateName = SensControl(self.controlState).name
+        self.controlStateName = _enum_name(SensControl, self.controlState)
         self.state = data.popleft()
-        self.stateName = SensState(self.state).name
+        self.stateName = _enum_name(SensState, self.state)
         self.preset = data.popleft()
-        self.presetName = SensPreset(self.preset).name
+        self.presetName = _enum_name(SensPreset, self.preset)
         self.value = sens_calc_value(data.popleft(), data.popleft())
         self.sun = sens_calc_value(data.popleft(), data.popleft())
         self.halfsun = sens_calc_value(data.popleft(), data.popleft())
@@ -439,11 +452,11 @@ class EV_UNITSENSSTATUS_1(EV_UNITSENSSTATUS_0):
         self.offset = sens_calc_value(data.popleft(), data.popleft())
         self.swing = sens_calc_value(data.popleft(), data.popleft())
         self.workingMode = data.popleft()
-        self.workingModeName = SensWorkingmode(self.workingMode).name
+        self.workingModeName = _enum_name(SensWorkingmode, self.workingMode)
         self.fanSpeed = data.popleft()
-        self.fanSpeedName = SensFanspeed(self.fanSpeed).name
+        self.fanSpeedName = _enum_name(SensFanspeed, self.fanSpeed)
         self.swingMode = data.popleft()
-        self.swingModeName = SensControl(self.swingMode).name
+        self.swingModeName = _enum_name(SensControl, self.swingMode)
 
 
 @final
