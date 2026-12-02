@@ -171,6 +171,14 @@ class SensUnit(BaseUnit):
             # TODO event 14
             elif packet.event == 15:
                 await self._update({"swing_mode": packet.state})
+            # What each sensor event number means is not documented (the
+            # gateway only forwards it from the node), so follow every one
+            # with a full status request: that answer carries on/off and
+            # idle/heating/cooling unambiguously.
+            try:
+                await self.requestStatus()
+            except ConnectionError:
+                pass
             return
         await super().handlePacket(packet)
 
