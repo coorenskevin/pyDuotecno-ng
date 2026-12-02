@@ -5,6 +5,7 @@ import logging
 
 from .protocol import NodeType, EV_NODEDATABASEINFO_2, BaseMessage
 from .unit import (
+    AudioExtUnit,
     BaseUnit,
     SwitchUnit,
     SensUnit,
@@ -111,6 +112,7 @@ class Node:
             "DUOSWITCH": DuoswitchUnit,
             "VIRTUAL": VirtualUnit,
             "CONTROL": ControlUnit,
+            "AUDIO_EXT": AudioExtUnit,
         }
         unit_class = unit_type_map.get(unit_type_name)
         if unit_class is None:
@@ -133,7 +135,7 @@ class Node:
                 if len(self.units) + len(self.ignoredUnits) == self.numUnits:
                     self.isLoaded.set()
                 return
-            if packet.unitTypeName in {"AUDIO_EXT", "AUDIO_BASIC", "AVMATRIC", "IRTX"}:
+            if packet.unitTypeName in {"AUDIO_BASIC", "AVMATRIC", "AVMATRIX", "IRTX"}:
                 self.ignoredUnits.add(packet.unit)
                 if len(self.units) + len(self.ignoredUnits) == self.numUnits:
                     self.isLoaded.set()

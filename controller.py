@@ -3,6 +3,7 @@
 from __future__ import annotations
 import asyncio
 import contextlib
+import json
 import logging
 import time
 from typing import Any, Final
@@ -18,7 +19,16 @@ from .protocol import (
     EV_HEARTBEATSTATUS_1,
 )
 from .node import Node
-from .unit import BaseUnit, ControlUnit, DimUnit, DuoswitchUnit, SensUnit, SwitchUnit, VirtualUnit
+from .unit import (
+    AudioExtUnit,
+    BaseUnit,
+    ControlUnit,
+    DimUnit,
+    DuoswitchUnit,
+    SensUnit,
+    SwitchUnit,
+    VirtualUnit,
+)
 import aiohttp
 
 
@@ -38,6 +48,19 @@ HB_INITIAL_DELAY: Final = 10
 COMMAND_PACE: Final = 0.1
 # After the status sweep, units that did not answer are shown anyway.
 SWEEP_GRACE: Final = 5
+# The gateway reads at most 20 frames per pass (firmware ipapp-2); status
+# requests go out in batches of that size with a short gap between batches.
+SWEEP_BATCH: Final = 20
+SWEEP_BATCH_GAP: Final = 0.01
+# Status requests are answered from the gateway's own unit database, never
+# from the CAN bus. Right after a gateway reboot that database is not ready
+# yet ([209,5] -> [64,5,state], 2 = ready; status requests then fail with
+# [17,128]), so the sweep waits for it.
+DB_READY_POLL: Final = 2
+DB_READY_TIMEOUT: Final = 300
+SWEEP_ROUNDS: Final = 3
+# Error codes in [17,<code>,...] that mean "ask again later".
+STATUS_RETRY_ERRORS: Final = {0x80, 0x83}
 # Reconnect backoff: first retry after RECONNECT_MIN_DELAY seconds, doubling up
 # to RECONNECT_MAX_DELAY, and it never gives up until disconnect() is called.
 RECONNECT_MIN_DELAY: Final = 5
@@ -66,7 +89,7 @@ class PyDuotecno:
     heartbeatReceived: asyncio.Event
     nextHeartbeat: float
     packetToWaitFor: str | None = None
-    packetWaiter: asyncio.Future[None] | None = None
+    packetWaiter: asyncio.Future[str] | None = None
     packetLock: asyncio.Lock
     nodes: dict[int, Node]
     host: str
@@ -273,6 +296,8 @@ class PyDuotecno:
                 await self.disconnect()
                 return
 
+            await self._wait_database_ready()
+
             if not reuse_nodes:
                 self._log.info("Starting scan, json_url: %s", self.json_url)
                 try:
@@ -300,7 +325,9 @@ class PyDuotecno:
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.get(url) as response:
                 response.raise_for_status()  # Raises if HTTP error
-                return await response.json(content_type=None)
+                # Gateway files may start with a UTF-8 byte-order mark
+                # (config/audio.json does), which json.loads rejects.
+                return json.loads((await response.read()).decode("utf-8-sig"))
 
     def _map_json_node_type(self, node_type: str | int | NodeType) -> NodeType:
         if isinstance(node_type, NodeType):
@@ -328,6 +355,7 @@ class PyDuotecno:
             "Duoswitch": DuoswitchUnit,
             "Virtual": VirtualUnit,
             "Control": ControlUnit,
+            "Audio": AudioExtUnit,
         }
         unit_class = unit_type_map.get(unit_type)
         if unit_class is None:
@@ -515,25 +543,114 @@ class PyDuotecno:
         # Store the normalized export for the HA wrapper, which uses it for
         # area/floor assignment after entities are created.
         self.json = {"devices": normalized_devices}
+        await self._load_audio_names()
+
+    async def _wait_database_ready(self) -> None:
+        """Wait until the gateway's unit database is ready ([64,5,2]).
+
+        A gateway that does not answer [209,5] (older firmware) is assumed
+        ready. Raises LoadFailure when it stays not ready too long; the caller
+        (setup or the reconnect loop) retries later.
+        """
+        deadline = time.monotonic() + DB_READY_TIMEOUT
+        while True:
+            try:
+                frame = await asyncio.wait_for(
+                    self.waitForPacket("64,5", "[209,5]"), timeout=PW_TIMEOUT
+                )
+            except TimeoutError:
+                self._log.debug("No database state reply; assuming ready")
+                return
+            try:
+                state = int(str(frame).split(",")[2])
+            except (IndexError, ValueError):
+                return
+            if state == 2:
+                return
+            if time.monotonic() > deadline:
+                raise LoadFailure(f"Gateway database not ready (state {state})")
+            self._log.info(
+                "Gateway database not ready yet (state %s, e.g. just rebooted); waiting",
+                state,
+            )
+            await asyncio.sleep(DB_READY_POLL)
+
+    async def _load_audio_names(self) -> None:
+        """Destination and source names for audio units from the gateway's
+        config/audio.json (what the Duotecno apps use). Optional."""
+        audio_units = [u for u in self.get_units("AudioExtUnit")]
+        if not audio_units:
+            return
+        url = str(
+            URL.build(scheme="http", host=self.host, port=8080).with_path(
+                "/fs/download/config/audio.json"
+            )
+        )
+        try:
+            rooms = await self.fetch_json(url)
+        except Exception as err:  # noqa: BLE001 - names are a nice-to-have
+            self._log.info("No audio names from %s (%s)", url, err)
+            return
+        if not isinstance(rooms, list):
+            return
+        for room in rooms:
+            try:
+                node = int(room["nodeaddress"]) & 0xFF
+                unit = self.nodes.get(node, None) and self.nodes[node].units.get(
+                    int(room["unitaddress"])
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not isinstance(unit, AudioExtUnit):
+                continue
+            destinations = []
+            for slot, dest in enumerate(room.get("destinations") or []):
+                if slot > 3:
+                    break
+                destinations.append(
+                    {
+                        "slot": slot,
+                        "name": str(dest.get("name") or f"{unit.name} {slot + 1}"),
+                        "max_volume": int(dest.get("maxvolume") or 100),
+                    }
+                )
+                for src in dest.get("sources") or []:
+                    try:
+                        unit.source_names[int(src["sourcenr"])] = str(src["name"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+            unit.destinations = destinations
 
     async def requestStatus(self) -> None:
         """Ask every unit for its status. Each unit turns available as soon as
-        its own answer arrives; the rest after SWEEP_GRACE seconds."""
+        its own answer arrives; the rest after SWEEP_GRACE seconds. If the
+        gateway answered "not ready / status unavailable" to any request, the
+        sweep is repeated once its database is ready (up to SWEEP_ROUNDS)."""
         started = time.monotonic()
         count = 0
         try:
-            for node in list(self.nodes.values()):
-                for unit in node.get_units():
-                    await unit.requestStatus()
-                    count += 1
-                    if count % 100 == 0:
-                        await asyncio.sleep(0)  # let the reader keep up
-            await asyncio.sleep(SWEEP_GRACE)
-        except ConnectionError:
+            for round_nr in range(1, SWEEP_ROUNDS + 1):
+                self._status_errors = 0
+                for node in list(self.nodes.values()):
+                    for unit in node.get_units():
+                        await unit.requestStatus()
+                        count += 1
+                await asyncio.sleep(SWEEP_GRACE)
+                if not self._status_errors:
+                    break
+                self._log.info(
+                    "Gateway answered %d status requests with 'not ready'; "
+                    "sweep round %d of %d",
+                    self._status_errors,
+                    round_nr + 1,
+                    SWEEP_ROUNDS,
+                )
+                await self._wait_database_ready()
+        except (ConnectionError, LoadFailure):
             # The link dropped mid-way; the reconnect loop will run this again.
             return
         self._log.info(
-            "Status sweep of %d units done in %.1fs", count, time.monotonic() - started
+            "Status sweep (%d requests) done in %.1fs", count, time.monotonic() - started
         )
         await self.enableAllUnits()
 
@@ -576,6 +693,7 @@ class PyDuotecno:
         await self.sendQueue.put(msg)
 
     async def _writeTask(self) -> None:
+        status_batch = 0
         while True:
             msg = await self.sendQueue.get()
             writer = self.writer
@@ -589,6 +707,12 @@ class PyDuotecno:
                 return
             if not msg.startswith("[209,3,"):
                 await asyncio.sleep(COMMAND_PACE)
+                status_batch = 0
+            else:
+                status_batch += 1
+                if status_batch >= SWEEP_BATCH:
+                    status_batch = 0
+                    await asyncio.sleep(SWEEP_BATCH_GAP)
 
     async def _loadTaskNodes(self) -> None:
         while len(self.nodes) < 1:
@@ -679,11 +803,11 @@ class PyDuotecno:
         expected_parts = self.packetToWaitFor.split(",")
         if received_parts[: len(expected_parts)] == expected_parts:
             if self.packetWaiter is not None and not self.packetWaiter.done():
-                self.packetWaiter.set_result(None)
+                self.packetWaiter.set_result(rpck)
             return True
         return False
 
-    async def waitForPacket(self, pstr: str, msg: str | None = None) -> None:
+    async def waitForPacket(self, pstr: str, msg: str | None = None) -> str | None:
         """Wait for a certain packet.
 
         Optionally send a message while holding the packet wait lock so fast
@@ -696,7 +820,7 @@ class PyDuotecno:
             try:
                 if msg is not None:
                     await self.write(msg)
-                await waiter
+                return await waiter
             finally:
                 if self.packetWaiter is waiter:
                     self.packetWaiter = None
@@ -716,6 +840,13 @@ class PyDuotecno:
                 self._log.exception("Unhandled packet handler failure")
 
     async def _handlePacket(self, packet: Packet) -> None:
+        if packet.cmdCode == 17:
+            # [17,<code>,...] error reply. 0x80 database not ready, 0x83 unit
+            # status unavailable: the sweep asks again.
+            if packet.method in STATUS_RETRY_ERRORS:
+                self._status_errors = getattr(self, "_status_errors", 0) + 1
+            self._log.debug("Gateway error reply: %s", packet)
+            return
         if packet.cls is None:
             self._log.debug(f"Ignoring packet: {packet}")
             return

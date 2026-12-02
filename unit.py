@@ -9,6 +9,7 @@ from .protocol import (
     EV_UNITSENSSTATUS_1,
     EV_UNITCONTROLSTATUS_0,
     EV_UNITMACROCOMMAND_0,
+    EV_UNITAUDIOEXTSTATUS_0,
     SwitchStatus,
     calc_value,
 )
@@ -433,3 +434,71 @@ class ControlUnit(VirtualUnit):
             await self._update({"status": packet.state})
             return
         await BaseUnit.handlePacket(self, packet)
+
+
+class AudioExtUnit(BaseUnit):
+    """Extended audio unit ("Audio", type 5, HC4): up to 4 destination slots
+    (speaker zones), each with a source (0-7) and a volume (0-100).
+
+    Reading the status is confirmed on Home. The commands (FC 208) come from
+    the decompiled gateway firmware and have NOT been sent to real hardware
+    yet: callers should keep them behind an explicit opt-in.
+    """
+
+    _unitType: int = 5
+    _sources: tuple = (None, None, None, None)
+    _volumes: tuple = (None, None, None, None)
+    _selected: int | None = None
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        # From the gateway's config/audio.json: [{"slot": 0, "name": "Lounge",
+        # "max_volume": 100}] ([] = no speakers configured), None = unknown.
+        self.destinations: list[dict] | None = None
+        self.source_names: dict[int, str] = {}
+
+    async def handlePacket(self, packet: BaseMessage) -> None:
+        if isinstance(packet, EV_UNITAUDIOEXTSTATUS_0):
+            await self._update(
+                {
+                    "sources": tuple(packet.sources),
+                    "volumes": tuple(packet.volumes),
+                    "selected": packet.selected,
+                }
+            )
+            return
+        await super().handlePacket(packet)
+
+    def get_source(self, slot: int) -> int | None:
+        return self._sources[slot] if 0 <= slot < len(self._sources) else None
+
+    def get_volume(self, slot: int) -> int | None:
+        return self._volumes[slot] if 0 <= slot < len(self._volumes) else None
+
+    def is_playing(self, slot: int) -> bool:
+        """A destination plays when a source is set for it."""
+        return self.get_source(slot) is not None
+
+    def _cmd(self, sub: int, slot: int, *args: int) -> str:
+        parts = [208, sub, self.node.address, self.unit, slot, *args]
+        return "[" + ",".join(str(int(p)) for p in parts) + "]"
+
+    async def destination_on(self, slot: int) -> None:
+        await self.writer(self._cmd(4, slot))
+
+    async def destination_off(self, slot: int) -> None:
+        await self.writer(self._cmd(5, slot))
+
+    async def volume_up(self, slot: int) -> None:
+        await self.writer(self._cmd(8, slot))
+
+    async def volume_down(self, slot: int) -> None:
+        await self.writer(self._cmd(9, slot))
+
+    async def set_volume(self, slot: int, volume: int) -> None:
+        await self.writer(self._cmd(0x0C, slot, max(0, min(100, int(volume)))))
+
+    async def select_source(self, slot: int, source: int) -> None:
+        # Argument order (destination, source) is inferred from the binding
+        # editor; the firmware notes only name the source.
+        await self.writer(self._cmd(1, slot, source))

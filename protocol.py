@@ -476,3 +476,28 @@ class EV_UNITCONTROLSTATUS_0(BaseNodeUnitTypeMessage):
         data.popleft()
         self.status = data.popleft()
         self.statusName = _enum_name(ControLStatus, self.status)
+
+
+class EV_UNITAUDIOEXTSTATUS_0(BaseNodeUnitTypeMessage):
+    """Extended (HC4) audio status, code 70 / 0x46.
+
+    [70,0,node,unit,type,config,selDest,src0..src3,vol0..vol3]: per
+    destination slot a source (0-7) and volume (0-100); 0xFF = not set.
+    Layout from the gateway firmware (CTxMsgUnitAudioExtStatus) and matched
+    against real frames from Home (2026-12-02).
+    """
+
+    config: int
+    selected: int | None
+    sources: list[int | None]
+    volumes: list[int | None]
+
+    def __init__(self, data: Deque[int]) -> None:
+        super().__init__(data)
+        values = [data.popleft() for _ in range(len(data))]
+        values += [0xFF] * max(0, 10 - len(values))
+        unset = lambda v: None if v == 0xFF else v  # noqa: E731
+        self.config = values[0]
+        self.selected = unset(values[1])
+        self.sources = [unset(v) for v in values[2:6]]
+        self.volumes = [unset(v) for v in values[6:10]]
