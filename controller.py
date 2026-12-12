@@ -686,6 +686,26 @@ class PyDuotecno:
                 gateway.softwareVersion = info.get("softwareVersion") or gateway.softwareVersion
                 gateway.productName = info.get("productName")
 
+    async def fetch_gateway_info(self) -> dict[str, Any] | None:
+        """Read the gateway's identity (nodeinfo.json); also works right after
+        a test-only connect. None when the gateway does not serve it."""
+        await self._load_gateway_info()
+        return self.gateway_info
+
+    @property
+    def gateway_id(self) -> str | None:
+        """The gateway's fixed 24-bit physical (hardware) address as 6 hex
+        digits, e.g. '1b1021'; stable across IP changes. None if unknown."""
+        if not self.gateway_info:
+            return None
+        try:
+            value = int(str(self.gateway_info.get("physicalAddress", "")), 0)
+        except ValueError:
+            return None
+        if not 0 < value <= 0xFFFFFF:
+            return None
+        return f"{value:06x}"
+
     def _http_url(self, path: str) -> str:
         return str(URL.build(scheme="http", host=self.host, port=8080).with_path(path))
 
