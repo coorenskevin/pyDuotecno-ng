@@ -1,0 +1,10 @@
+pyDuotecno-ng
+Copyright Kevin Coorens and contributors
+
+This product is derived from pyDuotecno
+(https://github.com/Cereal2nd/pyDuotecno),
+Copyright Maikel Punie, licensed under the Apache License, Version 2.0.
+
+The original files (controller.py, node.py, unit.py, protocol.py,
+exceptions.py) have been modified; see the git history of this repository
+for the changes.

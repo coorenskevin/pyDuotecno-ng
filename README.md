@@ -60,6 +60,10 @@ This matches Home Assistant expectations that:
 - published package versions correspond to tagged source releases
 - PyPI artifacts are built from the same tagged revision
 
+## Credits
+
+`pyDuotecno-ng` is derived from [pyDuotecno](https://github.com/Cereal2nd/pyDuotecno) by Maikel Punie ([@cereal2nd](https://github.com/cereal2nd)), the original Duotecno library for Home Assistant. Thank you, Maikel. This version was developed together with Duotecno and adds automatic reconnection, fast startup from the gateway's unit database export, multiple gateways and more unit types.
+
 ## License
 
-This project is licensed under the Apache License 2.0. See [`LICENSE`](LICENSE).
+This project is licensed under the Apache License 2.0. See [`LICENSE`](LICENSE). See [`NOTICE`](NOTICE) for attribution.

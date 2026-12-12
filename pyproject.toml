@@ -10,7 +10,8 @@ readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.12"
 authors = [
-  { name = "Coorens Kevin" }
+  { name = "Coorens Kevin" },
+  { name = "Maikel Punie", email = "maikel.punie@gmail.com" },
 ]
 keywords = ["duotecno", "home-assistant", "automation"]
 classifiers = [
